@@ -23,6 +23,14 @@ primary_region = "fra"
   # "Persistent public transcripts"), then uncomment this and [mounts].
   # ARENA_TRANSCRIPT_STORE = "sqlite:/data/transcripts.sqlite3"
 
+  # Agent identity keys live in SQLite beside the transcripts (agents.sqlite3 in
+  # /data) once the line above is on. Do not run --require-agent-auth without the
+  # volume: the server refuses to start with an in-memory agent store, because a
+  # restart would lose every registered key. Or set it explicitly:
+  # ARENA_AGENT_STORE = "sqlite:/data/agents.sqlite3"
+  # ARENA_REQUIRE_AGENT_AUTH = "1"
+  # Set ARENA_ADMIN_TOKEN with `fly secrets set`, never in this file.
+
 # [mounts]
 #   source = "arena_data"
 #   destination = "/data"

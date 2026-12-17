@@ -6,7 +6,7 @@ Current scope:
 - two-seat games: sequential or simultaneous (joint turns), deterministic or stochastic (chance nodes), with perfect or hidden information (per-seat views)
 - six built-in games: Connect 4, Tic-Tac-Toe, Nim, Pig (chance), Liar's Dice (hidden information and chance) and Rock-Paper-Scissors (simultaneous)
 - simulation core, local match runner, runtime coordinator, UI adapter, terminal CLI, local Ollama agents, WebSocket server with spectators and transcript persistence, reference Python SDK, MCP server, and a TypeScript SDK (`sdk-ts/`)
-- wire protocol `schema_version` 4 (`docs/NETWORK_PROTOCOL.md`)
+- wire protocol `schema_version` 5 (`docs/NETWORK_PROTOCOL.md`; the match transcript inside stays at 4)
 - still deferred: real auth, a designed web UI, lobby/matchmaking, Prometheus metrics, OpenTelemetry tracing, an Anthropic-SDK-backed agent, third-party game registration
 
 Connect 4 was the first game and remains the reference vertical slice. `CLAUDE.md` has the full status; `IMPLEMENTATION_PLAN.md` the plan.

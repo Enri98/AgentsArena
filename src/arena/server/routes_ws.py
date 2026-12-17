@@ -219,9 +219,12 @@ async def _verify_hello_auth(ws: WebSocket, hello: Any) -> tuple[bool, str | Non
     try:
         record = await store_call(state.agent_store.get, parsed.agent_id)
     except AgentStoreUnavailable:
+        # Our outage is not the caller's failed credential.
+        if limiter is not None and ticket is not None:
+            limiter.refund(ticket)
         await _close(ws, _CLOSE_TRY_AGAIN_LATER, "agent_store_unavailable")
         return False, None, None
-    if record is None or not verify_secret(parsed.secret, record.key_hash):
+    if not verify_secret(parsed.secret, record.key_hash if record is not None else None):
         logger.warning(
             "agent_auth_failed", schema_version=1, route="ws_play", agent_id=parsed.agent_id
         )
@@ -467,6 +470,13 @@ async def _play_session(
     admitted, joining = await _authenticate_join(ws, match, seat, hello)
     if not admitted:
         return
+    # The store read above awaited: the match may have been evicted or ended meanwhile.
+    if not _still_registered(ws, match_id):
+        await _close(ws, _CLOSE_MATCH_NOT_FOUND, "match_expired")
+        return
+    if _match_closed(match, app_state):
+        await _close(ws, _CLOSE_MATCH_NOT_FOUND, "match_over")
+        return
 
     # 6a. Section 13: a seat slot is claimed only by a valid hello. (A resume
     # with a valid token is exempt: a seat's own reconnect is never refused
@@ -686,6 +696,13 @@ async def _handle_reconnect(
 
     # Phase 43: a seat held by an authenticated agent resumes only for that agent.
     if not await _authenticate_resume(ws, match, seat, hello):
+        return
+    # The store read above awaited: the match may have been evicted or ended meanwhile.
+    if not _still_registered(ws, match_id):
+        await _close(ws, _CLOSE_MATCH_NOT_FOUND, "match_expired")
+        return
+    if _match_closed(match, app_state):
+        await _close(ws, _CLOSE_MATCH_NOT_FOUND, "match_over")
         return
 
     # Build new SeatConnection and send welcome.

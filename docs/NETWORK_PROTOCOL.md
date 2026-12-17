@@ -254,7 +254,10 @@ A seat proves an identity with the key in its `hello` (§8.1.1); anonymous play 
   a transcript, and is sent only in an `Authorization: Bearer <key>` header, never in a URL.
 - `display_name`: 1 to 64 characters after trimming surrounding whitespace, with no control,
   format (zero-width, bidirectional override), separator (other than a plain space), private-use
-  or unassigned characters. It is not unique; the `agent_id` is the identity.
+  or unassigned characters. It is not unique; the `agent_id` is the identity. A UI must show the
+  `display_name` that comes from the store (`agent.display_name` in a payload), never the
+  client-chosen `label` of `POST /matches`, and show the `agent_id` beside it: a name can imitate
+  another's.
 - **Registration mode** (a server setting, `docs/DEPLOYMENT.md`): `open` (default), where anyone
   may register, bounded per source IP (§13); or `operator`, where registering needs the
   operator's admin token as `Authorization: Bearer <admin token>`. The token is configured in the
@@ -453,8 +456,21 @@ The server checks a `hello` in a fixed order; §9 gives it.
   seat *i*. Another agent and an anonymous client are refused with the **same** close,
   `4403 seat_reserved`, so a probe cannot tell them apart. The refusal comes before the match's
   connection slot is claimed, so it holds nothing. A reservation is not shown anywhere until it
-  is taken. A reserved seat has no join deadline of its own: a match whose seats are never both
-  taken is evicted like any other (§13).
+  is taken.
+  - **One exception to the uniform refusal:** the reserved agent's own key, once the agent is
+    revoked, is refused `4401 agent_revoked` (the key verified; the reason is the agent's own
+    state, which only its holder can see). Everyone else still gets `4403`.
+  - **Join deadline.** A match with a reserved seat is aborted if a reserved seat is still
+    unclaimed `--reservation-join-deadline-ms` after creation (default 600000, at most 3600000;
+    `ARENA_RESERVATION_JOIN_DEADLINE_MS`). A seat waiting in the lobby then receives
+    `match_aborted` with `abort.reason` `reservation_expired` and the close `1000
+    match_aborted`; parked spectators are closed `1000 match_over`; `GET /matches/{id}` shows
+    `lifecycle: "aborted"`, and a later `hello` is refused `4410 match_over`. A match with no
+    reserved seat has no such deadline (it is evicted after an hour, §13). A match whose reserved
+    seats are all held when the deadline passes is untouched.
+  - **Self-play is allowed.** One agent may hold both seats of a match (reserve both for it, or
+    join both with its key). A ratings system must exclude such matches: both
+    `players[i].agent.agent_id` are equal.
 - **`--require-agent-auth`** (a server setting): a `hello` without `auth` is refused `4401
   agent_auth_required`. It does not apply to `POST /matches`, spectators or `GET`.
 - **Resume.** A resume needs **both** the `resume_token` and, for a seat held by an agent, a
@@ -689,7 +705,9 @@ The last frame; the server then closes with `1000 normal_closure`.
 ```
 
 - `abort` is the `AbortMetadataPayload` (§17). `reason` is one of `turn_deadline_expired`,
-  `peer_disconnected`, `heartbeat_timeout`, `adapter_error`, `turn_limit_exceeded`, `core_error`
+  `peer_disconnected`, `heartbeat_timeout`, `adapter_error`, `turn_limit_exceeded`,
+  `reservation_expired` (v5: a reserved seat was not taken before the join deadline, §8.1.1; the
+  match never started), `core_error`
   (the rules refused a simultaneous round, or the match failed to start) or `runtime_error` (the
   match failed to start, or the server's match driver failed). For a hidden-information game
   `cause_message` is always null.
@@ -789,7 +807,7 @@ No seat and no resume token: a reconnecting spectator says hello again and gets 
 | Code | Reasons | Meaning |
 |------|---------|---------|
 | `1000` | `normal_closure` | The match finished; `match_finished` was delivered. |
-| `1000` | `turn_deadline_expired`, `peer_disconnected` (also after a heartbeat timeout), `adapter_error`, `turn_limit_exceeded`, `core_error`; `match_aborted` for an abort before the match started | The match aborted; `match_aborted` was delivered. |
+| `1000` | `turn_deadline_expired`, `peer_disconnected` (also after a heartbeat timeout), `adapter_error`, `turn_limit_exceeded`, `core_error`, `reservation_expired`; `match_aborted` for an abort before the match started | The match aborted; `match_aborted` was delivered. |
 | `1000` | `superseded` | A resume replaced this connection (§11). |
 | `1000` | `match_over` | Spectator: the match has ended, or the spectator sent a message it may not. |
 | `1000` | `spectator_too_slow` | Spectator: its outbound queue overflowed (§13). |
@@ -961,6 +979,8 @@ IP" is the TCP peer, or the right-most entry of the operator's trusted client-ad
 - **Agent keys over the wire** count against the same failed-key caps as HTTP: a `hello` whose
   key fails to verify is one failure, a verified one is refunded, and past the cap a `hello` is
   closed `4429 agent_key_failures` without being compared.
+- **Join deadline for reserved seats** (§8.1.1): ten minutes by default, so a match waiting for
+  an agent that never comes frees its slot well before the hour of an unstarted match.
 - **Shared addresses.** These caps are per source IP. Behind a proxy that is not configured to
   pass the client address (`docs/DEPLOYMENT.md`), every client shares one address, so one abusive
   client can exhaust the registration, read and failed-key caps for all of them: it can delay

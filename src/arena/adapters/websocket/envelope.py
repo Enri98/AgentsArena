@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Annotated, Literal, Union, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from arena.adapters.websocket.messages import (
     MSG_ACTION_REJECTED,
@@ -180,8 +180,25 @@ def decode_envelope(obj: dict) -> WireEnvelope:
 
     try:
         return cast(WireEnvelope, envelope_cls.model_validate(obj))
+    except ValidationError as exc:
+        # Location and type only: pydantic's own text echoes input values, and an
+        # envelope can carry a credential (hello.auth).
+        raise WireDecodeError(
+            f"Envelope validation failed: {safe_validation_summary(exc)}"
+        ) from None
     except Exception as exc:
-        raise WireDecodeError(f"Envelope validation failed: {exc}") from exc
+        raise WireDecodeError(
+            f"Envelope validation failed: {type(exc).__name__}"
+        ) from None
+
+
+def safe_validation_summary(exc: ValidationError) -> str:
+    """Summarise a ValidationError as ``loc: type`` pairs, never echoing input."""
+    parts = []
+    for err in exc.errors(include_input=False, include_url=False, include_context=False):
+        loc = ".".join(str(x) for x in err["loc"]) or "<root>"
+        parts.append(f"{loc}: {err['type']}")
+    return "; ".join(parts[:10]) or "invalid"
 
 
 __all__: Sequence[str] = [
@@ -199,4 +216,5 @@ __all__: Sequence[str] = [
     "WelcomeEnvelope",
     "WireEnvelope",
     "decode_envelope",
+    "safe_validation_summary",
 ]

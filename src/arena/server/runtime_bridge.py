@@ -52,6 +52,7 @@ from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from pydantic import ValidationError
 
 from arena.adapters.in_process import (
     ActionResponsePayload,
@@ -75,6 +76,7 @@ from arena.adapters.websocket import (
     dumps,
     loads,
 )
+from arena.adapters.websocket.envelope import safe_validation_summary
 from arena.adapters.websocket.errors import WireProtocolError
 from arena.adapters.websocket.messages import (
     ActionRejectedBody,
@@ -1778,7 +1780,12 @@ async def run_match(
             except Exception as exc:
                 domain_err = DomainErrorPayload(
                     code="adapter_error",
-                    message=str(exc) or "Unknown error",
+                    message=(
+                        safe_validation_summary(exc)
+                        if isinstance(exc, ValidationError)
+                        else str(exc)
+                    )
+                    or "Unknown error",
                 )
                 rejected_turn_ids.add((active_seat, turn_id))
                 logger.warning(

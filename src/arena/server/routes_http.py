@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from arena.adapters.websocket.envelope import safe_validation_summary
 from arena.core.simultaneous import acting_seats
 from arena.server.agent_access import store_call
 from arena.server.agent_keys import is_valid_agent_id
@@ -35,6 +36,7 @@ from arena.server.errors import (
 from arena.server.payload_schemas import get_payload_schemas
 from arena.server.rate_limits import RateLimiter, RateLimitExceeded, client_address
 from arena.server.registry import MatchRegistry
+from arena.server.reservations import schedule_reservation_deadline
 from arena.server.runtime_bridge import final_result
 from arena.server.transcript_store import TranscriptStore, is_valid_match_id
 
@@ -168,7 +170,7 @@ async def create_match_handler(request: Request) -> JSONResponse:
     try:
         body = CreateMatchRequest.model_validate(raw)
     except ValidationError as exc:
-        return _error_response(400, "invalid_request", str(exc))
+        return _error_response(400, "invalid_request", safe_validation_summary(exc))
 
     try:
         _validate_range(
@@ -236,6 +238,7 @@ async def create_match_handler(request: Request) -> JSONResponse:
     except Exception as exc:
         return _error_response(500, "server_error", str(exc))
 
+    schedule_reservation_deadline(request.app.state, match)
     logger.info(
         "match_created",
         match_id=match.match_id,

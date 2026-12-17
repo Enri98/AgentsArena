@@ -87,6 +87,9 @@ class AbortReason(StrEnum):
     # The server's per-match turn cap (Phase 38 hardening): a game that can loop
     # forever must not pin server resources.
     TURN_LIMIT_EXCEEDED = "turn_limit_exceeded"
+    # Phase 43: a seat reserved for an agent was not taken before the join
+    # deadline, so the match that would never start is ended and frees its slot.
+    RESERVATION_EXPIRED = "reservation_expired"
 
 
 @dataclass(frozen=True)

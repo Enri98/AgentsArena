@@ -375,6 +375,81 @@ def test_reserving_a_seat_needs_a_real_active_agent() -> None:
         assert ok["agent_id"] not in json.dumps(status)
 
 
+def test_a_store_outage_over_the_wire_is_not_counted_as_a_failed_key() -> None:
+    import sqlite3
+
+    limiter = RateLimiter(
+        max_agent_key_failures_per_agent_per_ip_per_min=2,
+        max_agent_registrations_per_ip_per_min=100,
+        max_ws_opens_per_ip_per_min=1000,
+        max_ws_connections_per_ip=1000,
+        max_match_creations_per_ip_per_min=1000,
+    )
+    app = _app(rate_limiter=limiter)
+
+    async def run(server: RunningServer) -> list[tuple[int | None, str]]:
+        base = server.http_base_url
+        agent = _register(base, "target")
+        store = app.state.agent_store
+        real_get = store.get
+
+        def broken(_agent_id: str) -> Any:
+            raise sqlite3.OperationalError("locked")
+
+        store.get = broken
+        out = [
+            await _closed_with(_create(base)["seat_0_url"], _hello(0, key=agent["api_key"]))
+            for _ in range(5)
+        ]
+        store.get = real_get
+        # the outage left the caps untouched: the real key still gets in
+        match = _create(base)
+        ws = await connect(match["seat_0_url"])
+        await ws.send(dumps(_hello(0, key=agent["api_key"])))
+        out.append((None, (await _until(ws, "welcome"))["type"]))
+        await ws.close()
+        return out
+
+    with serve(app) as server:
+        results = asyncio.run(asyncio.wait_for(run(server), 60))
+    assert results[:5] == [(1013, "agent_store_unavailable")] * 5
+    assert results[5] == (None, "welcome")
+
+
+def test_a_match_evicted_during_the_key_check_is_not_resurrected() -> None:
+    import threading
+
+    app = _app()
+    entered, release = threading.Event(), threading.Event()
+
+    async def run(server: RunningServer) -> tuple[int | None, str]:
+        base = server.http_base_url
+        agent = _register(base, "slow")
+        match = _create(base)
+        store = app.state.agent_store
+        real_get = store.get
+
+        def slow(agent_id: str) -> Any:
+            entered.set()
+            release.wait(10)
+            return real_get(agent_id)
+
+        store.get = slow
+        task = asyncio.create_task(
+            _closed_with(match["seat_0_url"], _hello(0, key=agent["api_key"]))
+        )
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert app.state.match_registry.delete(match["match_id"])  # evicted mid-await
+        release.set()
+        result = await asyncio.wait_for(task, 10)
+        assert match["match_id"] not in app.state.match_registry.list_match_ids()
+        return result
+
+    with serve(app) as server:
+        result = asyncio.run(asyncio.wait_for(run(server), 60))
+    assert result[1] == "match_expired", result
+
+
 def test_guessing_keys_over_the_wire_is_capped() -> None:
     limiter = RateLimiter(
         max_agent_key_failures_per_agent_per_ip_per_min=2,
@@ -631,3 +706,169 @@ def test_a_hello_does_not_show_its_key_in_its_repr() -> None:
     assert "B" * 43 not in repr(body) and "B" * 43 not in str(body)
     envelope = _hello(0, key="aa_" + "A" * 22 + "." + "B" * 43)
     assert "B" * 43 not in repr(envelope)
+
+
+def test_a_malformed_frame_carrying_a_key_mid_turn_leaks_it_nowhere() -> None:
+    """A frame that fails validation must not echo its input (pydantic does by default)."""
+
+    tail = "LEAKTAIL" + "x" * 35
+    seen: list[str] = []
+
+    async def run(server: RunningServer) -> None:
+        base = server.http_base_url
+        alice, bob = _register(base, "alice"), _register(base, "bob")
+        match = _create(base, players=[{}, {}], per_action_retry_budget=3)
+        # pydantic truncates the input it echoes, so the tail of a key is what leaks
+        secret = alice["api_key"].split(".")[1]
+        seen.extend([alice["api_key"], secret, secret[-12:], tail, tail[-12:]])
+        bad_frames = [
+            # hello missing client_name, the auth key last
+            {
+                "type": "hello", "schema_version": 1, "match_id": None, "seat": 0,
+                "turn_id": None,
+                "payload": {
+                    "supported_schema_versions": [5], "requested_seat": 0,
+                    "auth": {"type": "agent_key", "key": alice["api_key"]},
+                },
+            },
+            {
+                "type": "hello", "schema_version": 1, "match_id": None, "seat": 0,
+                "turn_id": None,
+                "payload": {"client_name": 7, "client_version": "0",
+                            "supported_schema_versions": [5],
+                            "auth": {"type": "agent_key", "key": "aa_" + tail}},
+            },
+            # an action_response with a key in the wrong place
+            {
+                "type": "action_response", "schema_version": 5, "match_id": None, "seat": 0,
+                "turn_id": "t", "payload": {"action_response": {"game_id": "tictactoe",
+                    "schema_version": 1, "seat": 0, "action": {"row": tail, "column": tail}}},
+            },
+        ]
+        ws0 = await connect(match["seat_0_url"])
+        ws1 = await connect(match["seat_1_url"])
+        got: list[str] = []
+        await ws0.send(dumps(_hello(0, key=alice["api_key"])))
+        await _until(ws0, "welcome")
+        await ws1.send(dumps(_hello(1, key=bob["api_key"])))
+        await _until(ws1, "welcome")
+        frame = await _until(ws0, "observation_request")
+        for bad in bad_frames:
+            await ws0.send(json.dumps(bad))
+        await ws0.send(dumps(_move(0, _first_legal(frame))))
+        try:
+            while True:
+                raw = await asyncio.wait_for(ws0.recv(), timeout=3)
+                got.append(raw)
+                if json.loads(raw)["type"] in ("match_finished", "match_aborted"):
+                    break
+        except (TimeoutError, websockets.exceptions.ConnectionClosed):
+            pass
+        await ws0.close()
+        await ws1.close()
+        seen.append("".join(got))
+        assert any(json.loads(r)["type"] in ("error", "action_rejected") for r in got)
+
+    with capture_logs() as logs, serve(_app()) as server:
+        asyncio.run(asyncio.wait_for(run(server), 60))
+    dumped = json.dumps(logs, default=str)
+    frames_text = seen.pop()
+    for secret in seen:
+        assert secret not in dumped
+        assert secret not in frames_text
+
+
+# ---------------------------------------------------------------------------
+# Join deadline for reserved seats
+# ---------------------------------------------------------------------------
+
+
+def test_a_reserved_seat_that_is_never_taken_aborts_the_match() -> None:
+    app = _app(reservation_join_deadline_ms=400)
+
+    async def run(server: RunningServer) -> dict[str, Any]:
+        base = server.http_base_url
+        alice = _register(base, "alice")
+        match = _create(base, players=[{"agent_id": alice["agent_id"]}, {}])
+        unreserved = _create(base)  # no reservation: no deadline
+        # an anonymous opponent waits in seat 1, a spectator is parked
+        waiting = await connect(match["seat_1_url"])
+        await waiting.send(dumps(_hello(1)))
+        await _until(waiting, "welcome")
+        spectator = await connect(match["seat_0_url"].replace("/play?seat=0", "/spectate"))
+        await spectator.send(
+            json.dumps({
+                "type": "spectator_hello", "schema_version": 1, "match_id": None, "seat": None,
+                "turn_id": None,
+                "payload": {"client_name": "t", "client_version": "0",
+                            "supported_schema_versions": [5]},
+            })
+        )
+        lobby = await connect(unreserved["seat_1_url"])
+        await lobby.send(dumps(_hello(1)))
+        await _until(lobby, "welcome")
+        aborted = await _until(waiting, "match_aborted")
+        close = None
+        try:
+            await asyncio.wait_for(waiting.recv(), 5)
+        except websockets.exceptions.ConnectionClosed as exc:
+            close = (exc.rcvd.code, exc.rcvd.reason) if exc.rcvd else None
+        spectator_closed = False
+        try:
+            while True:
+                await asyncio.wait_for(spectator.recv(), 5)
+        except websockets.exceptions.ConnectionClosed:
+            spectator_closed = True
+        status = httpx.get(f"{base}/matches/{match['match_id']}").json()
+        late = await _closed_with(match["seat_0_url"], _hello(0, key=alice["api_key"]))
+        # the match with no reservation is still waiting for its opponent
+        still_open = lobby.close_code is None
+        await lobby.close()
+        return {
+            "aborted": aborted, "close": close, "status": status, "late": late,
+            "spectator_closed": spectator_closed, "still_open": still_open,
+        }
+
+    with serve(app) as server:
+        out = asyncio.run(asyncio.wait_for(run(server), 60))
+    assert out["aborted"]["payload"]["abort"]["reason"] == "reservation_expired"
+    assert "join deadline" in out["aborted"]["payload"]["abort"]["message"]
+    assert out["close"] == (1000, "match_aborted")
+    assert out["spectator_closed"]
+    assert out["status"]["lifecycle"] == "aborted"
+    assert out["late"] == (4410, "match_over")  # a late claimant is refused, not seated
+    assert out["still_open"]
+
+
+def test_a_claimed_reservation_is_not_aborted_by_the_deadline() -> None:
+    app = _app(reservation_join_deadline_ms=300)
+
+    async def run(server: RunningServer) -> str:
+        base = server.http_base_url
+        alice, bob = _register(base, "alice"), _register(base, "bob")
+        match = _create(
+            base, players=[{"agent_id": alice["agent_id"]}, {"agent_id": bob["agent_id"]}]
+        )
+        # Alice is in before the deadline; Bob is slow, and only seat 1 is unclaimed.
+        ws = await connect(match["seat_0_url"])
+        await ws.send(dumps(_hello(0, key=alice["api_key"])))
+        await _until(ws, "welcome")
+        await asyncio.sleep(0.1)
+        ws1 = await connect(match["seat_1_url"])
+        await ws1.send(dumps(_hello(1, key=bob["api_key"])))
+        await _until(ws1, "welcome")
+        await asyncio.sleep(0.5)  # past the deadline: the match is running
+        done = await asyncio.gather(_play_out(ws, 0), _play_out(ws1, 1))
+        await ws.close()
+        await ws1.close()
+        return str(done[0]["type"])
+
+    with serve(app) as server:
+        assert asyncio.run(asyncio.wait_for(run(server), 60)) == "match_finished"
+
+
+def test_the_join_deadline_is_validated() -> None:
+    for bad in (0, -5, 3_600_001):
+        with pytest.raises(ValueError):
+            create_app(reservation_join_deadline_ms=bad)
+    assert create_app().state.reservation_join_deadline_ms == 600_000

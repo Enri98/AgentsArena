@@ -18,10 +18,13 @@ from arena.server.agent_store import AgentStore, MemoryAgentStore
 from arena.server.config import (
     HEARTBEAT_INTERVAL_MS,
     HEARTBEAT_MAX_MISSES,
+    MAX_RESERVATION_JOIN_DEADLINE_MS,
     MAX_TURNS_PER_MATCH,
+    RESERVATION_JOIN_DEADLINE_MS,
 )
 from arena.server.rate_limits import RateLimiter
 from arena.server.registry import MatchRegistry
+from arena.server.reservations import cancel_reservation_deadline
 from arena.server.routes_agents import agent_store_unavailable
 from arena.server.routes_agents import router as agents_router
 from arena.server.routes_http import MAX_CONCURRENT_TRANSCRIPT_READS
@@ -107,6 +110,7 @@ def create_app(
     agent_registration: str = "open",
     admin_token: str | None = None,
     require_agent_auth: bool = False,
+    reservation_join_deadline_ms: int | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -155,8 +159,20 @@ def create_app(
         ``hello`` (``4401 agent_auth_required`` otherwise). Off by default:
         anonymous play is unchanged. ``POST /matches`` and spectating stay
         anonymous either way.
+    reservation_join_deadline_ms:
+        How long a seat reserved for an agent may stay unclaimed before the match
+        is aborted (``reservation_expired``). Defaults to ten minutes; at most
+        the unstarted-match age (one hour).
     """
 
+    if (
+        reservation_join_deadline_ms is not None
+        and not 1 <= reservation_join_deadline_ms <= MAX_RESERVATION_JOIN_DEADLINE_MS
+    ):
+        raise ValueError(
+            "reservation_join_deadline_ms must be between 1 and "
+            f"{MAX_RESERVATION_JOIN_DEADLINE_MS}"
+        )
     if agent_registration not in AGENT_REGISTRATION_MODES:
         raise ValueError(
             f"agent_registration must be one of {AGENT_REGISTRATION_MODES}, "
@@ -218,6 +234,7 @@ def create_app(
     )
 
     def _release_match_state(match_id: str) -> None:
+        cancel_reservation_deadline(app.state, match_id)
         _wake_waiters(app.state, match_id)
         for attr in _PER_MATCH_STATE_ATTRS:
             container = getattr(app.state, attr, None)
@@ -234,6 +251,11 @@ def create_app(
         heartbeat_max_misses if heartbeat_max_misses is not None else HEARTBEAT_MAX_MISSES
     )
     app.state.rate_limiter = limiter
+    app.state.reservation_join_deadline_ms = (
+        reservation_join_deadline_ms
+        if reservation_join_deadline_ms is not None
+        else RESERVATION_JOIN_DEADLINE_MS
+    )
     # Committed turns per match, chance turns included; see config.
     app.state.max_turns_per_match = (
         max_turns_per_match if max_turns_per_match is not None else MAX_TURNS_PER_MATCH

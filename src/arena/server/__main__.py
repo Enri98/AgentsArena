@@ -132,6 +132,27 @@ def build_parser() -> argparse.ArgumentParser:
             "Env: ARENA_REQUIRE_AGENT_AUTH=1."
         ),
     )
+    parser.add_argument(
+        "--reservation-join-deadline-ms",
+        type=_positive_int,
+        default=_env("ARENA_RESERVATION_JOIN_DEADLINE_MS"),
+        help=(
+            "How long a seat reserved for an agent (POST /matches players[i].agent_id) may "
+            "stay unclaimed before the match is aborted with reason reservation_expired "
+            "(default: 600000, ten minutes; at most 3600000). "
+            "Env: ARENA_RESERVATION_JOIN_DEADLINE_MS."
+        ),
+    )
+    parser.add_argument(
+        "--allow-ephemeral-agents",
+        action="store_true",
+        default=(_env("ARENA_ALLOW_EPHEMERAL_AGENTS") or "").lower() in ("1", "true", "yes", "on"),
+        help=(
+            "Allow --require-agent-auth with an in-memory agent store. Without this the "
+            "server refuses to start: every registered key would be lost on restart and "
+            "every agent locked out until it registers again. Env: ARENA_ALLOW_EPHEMERAL_AGENTS=1."
+        ),
+    )
     return parser
 
 
@@ -200,16 +221,35 @@ def main(argv: Sequence[str] | None = None) -> None:
             ("transcript_max_bytes", _positive_int),
             ("transcript_max_record_bytes", _positive_int),
             ("max_agents", _positive_int),
+            ("reservation_join_deadline_ms", _positive_int),
         ):
             value = getattr(args, name)
             if isinstance(value, str):
                 setattr(args, name, convert(value))
+        if args.reservation_join_deadline_ms is not None:
+            from arena.server.config import MAX_RESERVATION_JOIN_DEADLINE_MS
+
+            if args.reservation_join_deadline_ms > MAX_RESERVATION_JOIN_DEADLINE_MS:
+                raise ValueError(
+                    "reservation join deadline must be at most "
+                    f"{MAX_RESERVATION_JOIN_DEADLINE_MS} ms"
+                )
         if args.public_url:
             from arena.server.app import check_public_url
 
             check_public_url(args.public_url)
         if args.agent_store is None:
             args.agent_store = default_agent_store_spec(args.transcript_store)
+        if (
+            args.require_agent_auth
+            and args.agent_store == "memory"
+            and not args.allow_ephemeral_agents
+        ):
+            raise ValueError(
+                "--require-agent-auth with an in-memory agent store loses every key on "
+                "restart: use --agent-store sqlite:PATH (or --transcript-store sqlite:PATH, "
+                "which gives agents.sqlite3 beside it), or pass --allow-ephemeral-agents"
+            )
         if args.agent_registration not in ("open", "operator"):
             raise ValueError(
                 f"agent registration must be 'open' or 'operator', got {args.agent_registration!r}"
@@ -258,6 +298,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         UVICORN_WS_PING_TIMEOUT_S,
     )
 
+    if args.agent_store == "memory":
+        structlog.get_logger("arena.server").warning(
+            "agent_store_ephemeral",
+            detail="registered agents and their keys are lost on restart",
+            require_agent_auth=args.require_agent_auth,
+        )
     structlog.get_logger("arena.server").info(
         "server_config",
         transcript_store=args.transcript_store,
@@ -272,6 +318,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         max_agents=agent_store.max_agents,
         admin_token_configured=admin_token is not None,
         require_agent_auth=args.require_agent_auth,
+        reservation_join_deadline_ms=args.reservation_join_deadline_ms,
     )
 
     # The legacy websockets implementation corrupts its receive state when a
@@ -288,6 +335,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             agent_registration=args.agent_registration,
             admin_token=admin_token,
             require_agent_auth=args.require_agent_auth,
+            reservation_join_deadline_ms=args.reservation_join_deadline_ms,
         ),
         host=args.host,
         port=args.port,

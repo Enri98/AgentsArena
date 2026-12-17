@@ -141,37 +141,32 @@ class SqliteAgentStore:
         if self.path.parent != Path("."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        # The file holds key digests: owner-only from the first byte. The main
-        # file is created 0600 before SQLite opens it (a chmod afterwards left a
-        # window), and a restrictive umask covers the WAL and shared-memory
-        # sidecars, which SQLite creates with its own default mode.
-        old_umask = os.umask(0o077)
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        # The file holds key digests: owner-only from the first byte. The main file
+        # and the WAL and shared-memory sidecars are created 0600 before SQLite opens
+        # them (a chmod afterwards left a window), with no process-wide umask change.
+        # An empty sidecar is valid: SQLite adopts it.
+        for suffix in ("", "-wal", "-shm"):
+            target = f"{self.path}{suffix}"
+            fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
             os.close(fd)
             with contextlib.suppress(OSError):
-                os.chmod(self.path, 0o600)  # an existing, looser file
-            # One connection serialised by the lock; the server calls in from
-            # worker threads, hence check_same_thread=False.
-            self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS agents ("
-                " agent_id TEXT PRIMARY KEY,"
-                " display_name TEXT NOT NULL,"
-                " created_at REAL NOT NULL,"
-                " key_hash TEXT NOT NULL,"
-                " revoked_at REAL)"
-            )
-            # Force the sidecars into existence while the umask is in force.
-            self._db.execute("SELECT COUNT(*) FROM agents").fetchone()
-            self._db.execute("BEGIN IMMEDIATE")
-            self._db.execute("COMMIT")
-            for suffix in ("-wal", "-shm"):
-                with contextlib.suppress(OSError):
-                    os.chmod(f"{self.path}{suffix}", 0o600)
-        finally:
-            os.umask(old_umask)
+                os.chmod(target, 0o600)  # an existing, looser file
+        # One connection serialised by the lock; the server calls in from worker
+        # threads, hence check_same_thread=False.
+        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS agents ("
+            " agent_id TEXT PRIMARY KEY,"
+            " display_name TEXT NOT NULL,"
+            " created_at REAL NOT NULL,"
+            " key_hash TEXT NOT NULL,"
+            " revoked_at REAL)"
+        )
+        # Anything SQLite created or recreated meanwhile gets the same mode.
+        for suffix in ("-wal", "-shm"):
+            with contextlib.suppress(OSError):
+                os.chmod(f"{self.path}{suffix}", 0o600)
         self._closed = False
 
     def _check_open(self) -> None:

@@ -821,6 +821,22 @@ def test_a_storage_failure_is_a_503_without_detail() -> None:
     assert "secret-statement" not in json.dumps(logs, default=str)
 
 
+def test_a_store_outage_is_not_counted_as_a_failed_credential() -> None:
+    limiter = RateLimiter(
+        max_agent_key_failures_per_agent_per_ip_per_min=2,
+        max_agent_key_failures_per_ip_per_min=2,
+    )
+    app = _app(agent_store=_BrokenStore(), rate_limiter=limiter)
+    agent_id = "ag_" + "A" * 22
+    key = "aa_" + "A" * 22 + "." + "B" * 43
+    with TestClient(app, raise_server_exceptions=False) as client:
+        codes = [
+            client.post(f"/agents/{agent_id}/rotate-key", headers=_bearer(key)).status_code
+            for _ in range(8)
+        ]
+    assert codes == [503] * 8  # never 429: the caller did nothing wrong
+
+
 # ---------------------------------------------------------------------------
 # Seat reservation at match creation (Phase 43 Slice 2)
 # ---------------------------------------------------------------------------

@@ -292,6 +292,8 @@ Every setting is a flag of `python -m arena.server` and an environment variable;
 | `ARENA_ADMIN_TOKEN` | none (environment only) | unset | The operator's secret, at least 32 characters. Required for `operator` registration; it can also revoke any agent. Never a flag, never logged |
 | `ARENA_AGENT_STORE` | `--agent-store` | `agents.sqlite3` beside the durable transcript store; `memory` when there is none | `memory` (agents and keys are lost on restart) or `sqlite:PATH` |
 | `ARENA_REQUIRE_AGENT_AUTH` | `--require-agent-auth` | off | Every seat must authenticate with an agent key (`1`/`true` to enable) |
+| `ARENA_RESERVATION_JOIN_DEADLINE_MS` | `--reservation-join-deadline-ms` | `600000` | A match with a seat reserved for an agent is aborted (`reservation_expired`) if that seat is unclaimed this long after creation; at most `3600000` |
+| `ARENA_ALLOW_EPHEMERAL_AGENTS` | `--allow-ephemeral-agents` | off | Let `--require-agent-auth` start with an in-memory agent store. Without it the server refuses to start: a restart would lose every key and lock every agent out. A memory store always logs the warning `agent_store_ephemeral` |
 | `ARENA_MAX_AGENTS` | `--max-agents` | `100000` | Most agents registered; `POST /agents` answers `503` beyond it |
 
 **Requiring authentication.** `--require-agent-auth` refuses any seat that does not authenticate,

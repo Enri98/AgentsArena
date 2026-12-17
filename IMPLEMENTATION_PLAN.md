@@ -4776,10 +4776,35 @@ match transcript inside (`arena.match`) stays at 4. The earlier "sidecar, no bum
   `authenticated: true`; seat 1's welcome showed both agents; seat 0's first `match_state`
   showed both; `GET /matches` and the v5 public transcript carried both identities. No key or
   secret in any frame, HTTP response or the server log.
-- **Known limits.** One agent may take both seats (self-play is allowed). A reserved seat has no
-  join deadline beyond the 1 h eviction of an unstarted match. A spectator attached before both
-  seats join learns identities from `match_state` and the final transcript. The UI adapter
-  payloads are unchanged.
+- **Slice 2 review fixes (2026-12-17; a test for each).**
+  1. **Key leak (confirmed).** A malformed envelope's pydantic message echoed a truncated
+     `input_value`, which carried the tail of a `hello.auth.key`, into the log and the `error`
+     frame. `decode_envelope` now reports `loc: type` only (`safe_validation_summary`, also used
+     for the `POST /matches` 400 and for an action that fails its game's schema). A test sends
+     malformed frames carrying a key mid-turn and checks the log and every frame for the key and
+     its tail.
+  2. Stale `schema_version` statements in `AGENTS.md` and `docs/ADDING_A_GAME.md` now say 5.
+  3. **Ephemeral agent store.** `--require-agent-auth` with an in-memory agent store now refuses
+     to start unless `--allow-ephemeral-agents` (`ARENA_ALLOW_EPHEMERAL_AGENTS`) is given, and a
+     memory store always logs the warning `agent_store_ephemeral`. Chosen over a warning alone
+     because a restart would lock out every agent while looking healthy; the cost is one extra
+     flag for a throwaway demo. `fly.toml` and DEPLOYMENT.md show the durable store.
+  4. A store outage refunds the rate-limit ticket (WS and HTTP), so it is never counted as a
+     failed credential.
+  5. Nits: the WS path compares against a dummy hash for an unknown agent; the join and resume
+     paths re-check that the match is still registered and open after the key check; the
+     `agent_revoked` reservation exception is in §8.1.1; the process-wide umask is gone (the
+     SQLite file and both sidecars are created 0600 before SQLite opens them); the protocol and
+     DEPLOYMENT.md say a UI must render the store-sourced `display_name`, not the client label.
+- **Decisions (Enri, 2026-12-17).** Self-play is allowed (one agent in both seats): documented,
+  and a ratings phase must exclude such matches. **Join deadline for reserved seats:**
+  `--reservation-join-deadline-ms` / `ARENA_RESERVATION_JOIN_DEADLINE_MS`, default 10 minutes,
+  at most one hour; a match whose reserved seat is unclaimed then is aborted with the new abort
+  reason `reservation_expired` (waiting seat gets `match_aborted`, parked spectators close, the
+  slot frees). It is an event-loop timer armed by `POST /matches`, not a sweep. **Deferred:** an
+  operator abort-match endpoint.
+- **Known limits.** A spectator attached before both seats join learns identities from
+  `match_state` and the final transcript. The UI adapter payloads are unchanged (slice 3).
 - **Docs still to do in slice 3 (not done here):** README, `CLAUDE.md`, `AGENTS.md`, handoff,
   CHANGELOG (the `CLAUDE.md` files are not edited by the coder agent; flag for the owner).
 
@@ -4794,7 +4819,6 @@ match transcript inside (`arena.match`) stays at 4. The earlier "sidecar, no bum
 Decided by Enri (2026-12-17): identity goes in the public transcript (wire v5); display names are
 not unique; revoking an agent blocks resume and new joins only.
 
-Open questions for Enri:
-- Slice 2 allows one agent in both seats of a match (self-play). Refuse it, or keep it?
-- Should a reserved seat expire (a join deadline), or is the 1 h eviction of an unstarted match enough?
-- Build the operator abort-match path now (deferred), with a later phase's results store?
+Deferred: an operator abort-match endpoint (abort a running match by id, admin token).
+
+Open questions for Enri: none outstanding after the slice 2 review.

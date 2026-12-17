@@ -21,7 +21,7 @@ import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from arena.server.agent_access import store_call
+from arena.server.agent_access import AgentStoreUnavailable, store_call
 from arena.server.agent_keys import (
     is_valid_agent_id,
     new_credentials,
@@ -279,7 +279,13 @@ async def _authenticate_key(
     parsed = parse_api_key(token) if token is not None else None
     if parsed is None or parsed.agent_id != agent_id:
         return _unauthorized(route, agent_id)
-    record = await store_call(_store(request).get, agent_id)
+    try:
+        record = await store_call(_store(request).get, agent_id)
+    except AgentStoreUnavailable:
+        # Our outage is not the caller's failed credential.
+        if limiter is not None and ticket is not None:
+            limiter.refund(ticket)
+        raise
     if not verify_secret(parsed.secret, record.key_hash if record is not None else None):
         return _unauthorized(route, agent_id)
     assert record is not None  # verify_secret fails for None

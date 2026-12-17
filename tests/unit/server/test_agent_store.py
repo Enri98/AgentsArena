@@ -269,3 +269,13 @@ def test_open_agent_store_specs(tmp_path: Path) -> None:
     for bad in ("", "file:x", "sqlite:", "sqlite::memory:", "postgres:x", "memory:x"):
         with pytest.raises(ValueError):
             open_agent_store(bad)
+
+
+def test_opening_the_store_never_touches_the_process_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+    real = os.umask
+    monkeypatch.setattr(os, "umask", lambda m: calls.append(m) or real(m))
+    SqliteAgentStore(tmp_path / "agents.sqlite3").close()
+    assert calls == []
