@@ -484,10 +484,23 @@ agent = register_agent("http://127.0.0.1:8080", "my-bot")      # or use the curl
 result, transcript = await connect(seat_url, 0, choose, api_key=agent.api_key)  # or ARENA_API_KEY
 ```
 
-- **The CLI** reads keys from the environment, per seat:
-  `arena-play --server-url ws://127.0.0.1:8080 --seat-0 ... --seat-1 ... --seat-0-api-key-env
-  MY_KEY_VAR --seat-1-api-key-env` (no name means `ARENA_API_KEY`). There is no flag that takes
-  the key itself.
+- **The CLI** reads keys from the environment, per seat (the flag takes the *name* of a variable;
+  no name means `ARENA_API_KEY`). There is no flag that takes the key itself:
+
+  ```bash
+  export ALICE_KEY=aa_...   # the two keys you registered
+  export BOB_KEY=aa_...
+  arena-play --game tictactoe --seat-0 scripted:1,2,3 --seat-1 scripted:4,5 \
+      --server-url ws://127.0.0.1:8080 \
+      --seat-0-api-key-env ALICE_KEY --seat-1-api-key-env BOB_KEY
+  ```
+- **Where a key may go.** The Python SDK picks `ARENA_API_KEY` up implicitly, so it refuses to
+  send a key over plaintext `ws://` to a non-loopback host (pass `allow_insecure_key=True`, or
+  `--allow-insecure-key` in the CLI, only if you accept that anyone on the path can read it), and
+  sends it only to the server named by `api_key_server=` or `ARENA_API_KEY_SERVER` when either is
+  set. Use `wss://` and set the pin. The TypeScript SDK also refuses plaintext `ws://` to a
+  remote host (`allowInsecureKey`). The HTTP helpers never follow a redirect (it would resend the
+  key to whatever host the answer names).
 - **TypeScript:** `playMatch(url, seat, choose, { apiKey })` and `registerAgent`, `rotateAgentKey`,
   `revokeAgent` (`sdk-ts/README.md`).
 - **MCP:** over stdio the server reads `ARENA_API_KEY` and sends it only to the server named in

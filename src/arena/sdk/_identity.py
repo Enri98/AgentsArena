@@ -19,6 +19,8 @@ from arena.sdk.errors import AuthenticationError
 
 #: The environment variable the SDK, CLI and MCP server read a key from.
 API_KEY_ENV: Final = "ARENA_API_KEY"
+#: The server a key is issued for. When set, the SDK sends the key nowhere else.
+API_KEY_SERVER_ENV: Final = "ARENA_API_KEY_SERVER"
 
 _API_KEY = re.compile(r"aa_([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})")
 
@@ -83,9 +85,27 @@ def resolve_api_key(
     return ApiKey(value) if value else None
 
 
-def read_key_from_env(name: str, *, env: Mapping[str, str] | None = None) -> ApiKey:
-    """The key stored in environment variable ``name`` (a CLI ``--...-api-key-env``)."""
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+
+def is_env_name(name: str) -> bool:
+    """Whether ``name`` can be an environment variable name and is not a pasted key."""
+
+    return _ENV_NAME.fullmatch(name) is not None and _API_KEY.fullmatch(name) is None
+
+
+def read_key_from_env(name: str, *, env: Mapping[str, str] | None = None) -> ApiKey:
+    """The key stored in environment variable ``name`` (a CLI ``--...-api-key-env``).
+
+    ``name`` is the *name* of a variable. One that is not a valid name (a key pasted
+    by mistake, say) is refused without being echoed.
+    """
+
+    if not is_env_name(name):
+        raise AuthenticationError(
+            "That is not an environment variable name. Pass the name of the variable "
+            "that holds the key (for example ARENA_API_KEY), never the key."
+        )
     value = (env if env is not None else os.environ).get(name, "").strip()
     if not value:
         raise AuthenticationError(f"The environment variable {name} is not set.")
@@ -115,11 +135,12 @@ def check_seat_is_authenticated(welcome: object, seat: int, key: ApiKey) -> None
         )
 
 
-def server_origin(url: str) -> tuple[str, int] | None:
-    """``(host, port)`` of a server URL, treating ws/http and wss/https alike.
+def server_origin(url: str) -> tuple[bool, str, int] | None:
+    """``(secure, host, port)`` of a server URL, treating ws/http and wss/https alike.
 
-    ``None`` when the URL has no host. Used to decide whether a key may be sent to
-    a server: a key must go only where it was issued.
+    ``secure`` is true for wss/https: ``ws://good:443`` is not ``wss://good``.
+    ``None`` when the URL has no host, an unknown scheme or port 0. Used to decide
+    whether a key may be sent to a server: a key must go only where it was issued.
     """
 
     from urllib.parse import urlsplit
@@ -127,18 +148,71 @@ def server_origin(url: str) -> tuple[str, int] | None:
     try:
         parts = urlsplit(url.strip())
         host = (parts.hostname or "").lower()
+        if parts.scheme not in ("ws", "wss", "http", "https") or not host:
+            return None
         secure = parts.scheme in ("wss", "https")
-        port = parts.port or (443 if secure else 80)
+        port = parts.port if parts.port is not None else (443 if secure else 80)
     except ValueError:
         return None
-    return (host, port) if host else None
+    return (secure, host, port) if port > 0 else None
+
+
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+def is_insecure_remote(url: str) -> bool:
+    """Whether ``url`` is plaintext ``ws://`` (or ``http://``) to a non-loopback host."""
+
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return True
+    if parts.scheme in ("wss", "https"):
+        return False
+    return not (host in _LOOPBACK or host.startswith("127."))
+
+
+def check_key_destination(
+    url: str,
+    *,
+    api_key_server: str | None = None,
+    allow_insecure_key: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse to send a key where it should not go. Raises :class:`AuthenticationError`.
+
+    - The server must match ``api_key_server`` (else ``ARENA_API_KEY_SERVER`` when set).
+    - Plaintext ``ws://`` to a non-loopback host is refused unless ``allow_insecure_key``:
+      anyone on the path would read the key.
+    """
+
+    pin = api_key_server or (env if env is not None else os.environ).get(API_KEY_SERVER_ENV)
+    if pin:
+        pinned = server_origin(pin)
+        if pinned is None or server_origin(url) != pinned:
+            raise AuthenticationError(
+                "This server is not the one the API key is pinned to "
+                f"({API_KEY_SERVER_ENV} or api_key_server). Not sending the key."
+            )
+    if not allow_insecure_key and is_insecure_remote(url):
+        raise AuthenticationError(
+            "Refusing to send an API key over plaintext ws:// to a non-local host: "
+            "use wss://, or pass allow_insecure_key=True if you accept the risk."
+        )
 
 
 __all__: Sequence[str] = [
     "API_KEY_ENV",
+    "API_KEY_SERVER_ENV",
     "ApiKey",
     "ApiKeyArg",
+    "check_key_destination",
     "check_seat_is_authenticated",
+    "is_env_name",
+    "is_insecure_remote",
     "read_key_from_env",
     "resolve_api_key",
     "server_origin",

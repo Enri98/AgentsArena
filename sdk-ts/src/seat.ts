@@ -5,7 +5,7 @@
  */
 
 import { Connection } from "./connection.ts";
-import { type ApiKey, checkSeatIsAuthenticated, toApiKey } from "./identity.ts";
+import { type ApiKey, AuthenticationError, checkSeatIsAuthenticated, isInsecureRemote, toApiKey } from "./identity.ts";
 import {
   CLIENT_NAME,
   CLIENT_VERSION,
@@ -34,6 +34,11 @@ export interface ConnectOptions {
    * Omit it to play anonymously (use `apiKeyFromEnv()` to read `ARENA_API_KEY`).
    */
   apiKey?: string | ApiKey;
+  /**
+   * Allow sending the key over plaintext `ws://` to a non-loopback host. Off by default: the key
+   * would cross the network in the clear. Use `wss://`.
+   */
+  allowInsecureKey?: boolean;
 }
 
 /** A fresh turn id. `crypto.randomUUID` is missing outside secure contexts (plain http pages). */
@@ -57,6 +62,11 @@ export class SeatSession {
   static async connect(url: string, seat: number, options: ConnectOptions = {}): Promise<SeatSession> {
     const timeoutMs = options.handshakeTimeoutMs ?? 10_000;
     const key = options.apiKey === undefined ? null : toApiKey(options.apiKey); // before opening anything
+    if (key !== null && !options.allowInsecureKey && isInsecureRemote(url)) {
+      throw new AuthenticationError(
+        "Refusing to send an API key over plaintext ws:// to a non-local host: use wss://, or set allowInsecureKey.",
+      );
+    }
     const connection = await Connection.open(url, timeoutMs);
     try {
       return new SeatSession(connection, await SeatSession.#handshake(connection, seat, options, key));

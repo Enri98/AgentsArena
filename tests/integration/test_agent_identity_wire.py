@@ -872,3 +872,38 @@ def test_the_join_deadline_is_validated() -> None:
         with pytest.raises(ValueError):
             create_app(reservation_join_deadline_ms=bad)
     assert create_app().state.reservation_join_deadline_ms == 600_000
+
+
+def test_the_join_deadline_timer_follows_the_reservation_not_the_match() -> None:
+    app = _app(reservation_join_deadline_ms=600_000)
+
+    def armed(match_id: str) -> bool:
+        return match_id in getattr(app.state, "_reservation_timers", {})
+
+    async def run(server: RunningServer) -> list[bool]:
+        base = server.http_base_url
+        alice, bob = _register(base, "alice"), _register(base, "bob")
+        match = _create(base, players=[{"agent_id": alice["agent_id"]}, {}])
+        mid = match["match_id"]
+        states = [armed(mid)]  # armed at creation
+        ws = await connect(match["seat_0_url"])
+        await ws.send(dumps(_hello(0, key=alice["api_key"])))
+        await _until(ws, "welcome")
+        states.append(armed(mid))  # the reserved seat is held: nothing to wait for
+        await ws.close()
+        await asyncio.sleep(0.3)
+        states.append(armed(mid))  # given up before the start: awaited again
+        ws0 = await connect(match["seat_0_url"])
+        await ws0.send(dumps(_hello(0, key=alice["api_key"])))
+        await _until(ws0, "welcome")
+        ws1 = await connect(match["seat_1_url"])
+        await ws1.send(dumps(_hello(1, key=bob["api_key"])))
+        await _until(ws1, "welcome")
+        await asyncio.sleep(0.2)
+        states.append(armed(mid))  # started: no timer pins the match
+        await ws0.close()
+        await ws1.close()
+        return states
+
+    with serve(app) as server:
+        assert asyncio.run(asyncio.wait_for(run(server), 60)) == [True, False, True, False]

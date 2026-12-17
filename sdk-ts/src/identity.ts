@@ -59,6 +59,22 @@ export class ApiKey {
   }
 }
 
+/**
+ * Whether `url` is plaintext `ws://` (or `http://`) to a non-loopback host: a key sent there
+ * crosses the network in the clear.
+ */
+export function isInsecureRemote(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol === "wss:" || parsed.protocol === "https:") return false;
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return !(host === "localhost" || host === "::1" || host.startsWith("127."));
+}
+
 /** Accept a string or an `ApiKey`. */
 export function toApiKey(key: string | ApiKey): ApiKey {
   return key instanceof ApiKey ? key : new ApiKey(key);
@@ -88,7 +104,7 @@ export function checkSeatIsAuthenticated(welcome: WelcomeBody, seat: number, key
         "(an older server, or one without agent identity). Not playing.",
     );
   }
-  const mine = welcome.players.find((player) => player.seat === seat);
+  const mine = (welcome.players ?? []).find((player) => player.seat === seat);
   if (!mine?.agent || mine.agent.agent_id !== key.agentId) {
     throw new AuthenticationError(
       `The server authenticated this seat as a different agent than the key's (${key.agentId}). Not playing.`,

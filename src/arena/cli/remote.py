@@ -49,6 +49,7 @@ async def run_remote_seat_async(
     *,
     resume_token: str | None = None,
     api_key: Any = False,
+    allow_insecure_key: bool = False,
 ) -> tuple[Any, Any]:
     """Connect a single seat to arena.server and drive it to match completion.
 
@@ -77,23 +78,33 @@ async def run_remote_seat_async(
     """
     from arena.sdk import connect
 
-    return await connect(url, seat, choose, resume_token=resume_token, api_key=api_key)
+    return await connect(
+        url,
+        seat,
+        choose,
+        resume_token=resume_token,
+        api_key=api_key,
+        allow_insecure_key=allow_insecure_key,
+    )
 
 
 async def _run_seat(
-    url: str, seat: int, choose: Callable, api_key: Any = False
+    url: str, seat: int, choose: Callable, api_key: Any = False, allow_insecure_key: bool = False
 ) -> tuple[Any, Any]:
-    return await run_remote_seat_async(url, seat, choose, api_key=api_key)
+    return await run_remote_seat_async(
+        url, seat, choose, api_key=api_key, allow_insecure_key=allow_insecure_key
+    )
 
 
 async def _gather_seats(
     seat_urls: Sequence[str],
     seat_chooses: Sequence[Callable],
     api_keys: Sequence[Any] | None = None,
+    allow_insecure_key: bool = False,
 ) -> list[tuple[Any, Any]]:
     keys = list(api_keys) if api_keys is not None else [False] * len(seat_urls)
     tasks = [
-        _run_seat(url, seat, choose, keys[seat])
+        _run_seat(url, seat, choose, keys[seat], allow_insecure_key)
         for seat, (url, choose) in enumerate(zip(seat_urls, seat_chooses))
     ]
     return list(await asyncio.gather(*tasks))
@@ -103,6 +114,7 @@ def run_remote_seats_sync(
     seat_urls: Sequence[str],
     seat_chooses: Sequence[Callable],
     api_keys: Sequence[Any] | None = None,
+    allow_insecure_key: bool = False,
 ) -> list[tuple[Any, Any]]:
     """Block until all seat connections to the server complete.
 
@@ -121,7 +133,7 @@ def run_remote_seats_sync(
     -------
     List of ``(result_dict, transcript)`` tuples in seat order.
     """
-    return asyncio.run(_gather_seats(seat_urls, seat_chooses, api_keys))
+    return asyncio.run(_gather_seats(seat_urls, seat_chooses, api_keys, allow_insecure_key))
 
 
 __all__: tuple[str, ...] = (

@@ -39,7 +39,11 @@ def _timers(app_state: Any) -> dict[str, asyncio.TimerHandle]:
 def schedule_reservation_deadline(app_state: Any, match: Match) -> None:
     """Arm the join deadline for ``match`` (a no-op without a reserved seat)."""
 
-    if not match.reserved_agents:
+    if (
+        not match.reserved_agents
+        or match.match_id in _timers(app_state)
+        or match.session.lifecycle.value != "created"
+    ):
         return
     loop = asyncio.get_running_loop()
     delay_s = app_state.reservation_join_deadline_ms / 1000.0
@@ -56,6 +60,12 @@ def cancel_reservation_deadline(app_state: Any, match_id: str) -> None:
     handle = _timers(app_state).pop(match_id, None)
     if handle is not None:
         handle.cancel()
+
+
+def reserved_seats_claimed(match: Match) -> bool:
+    """Whether every reserved seat is held by its agent right now."""
+
+    return not _unclaimed(match)
 
 
 def _unclaimed(match: Match) -> list[int]:
@@ -138,6 +148,7 @@ async def expire_reservation(app_state: Any, match_id: str) -> bool:
 
 __all__ = [
     "cancel_reservation_deadline",
+    "reserved_seats_claimed",
     "expire_reservation",
     "schedule_reservation_deadline",
 ]

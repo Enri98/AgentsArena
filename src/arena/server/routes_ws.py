@@ -33,6 +33,11 @@ from arena.server.rate_limits import (
     client_address,
 )
 from arena.server.registry import Match, MatchRegistry
+from arena.server.reservations import (
+    cancel_reservation_deadline,
+    reserved_seats_claimed,
+    schedule_reservation_deadline,
+)
 from arena.server.runtime_bridge import (
     WS_CLOSE_NORMAL,
     MatchConnections,
@@ -500,6 +505,9 @@ async def _play_session(
     conn = SeatConnection(websocket=ws, seat=seat)
     seat_slots[match_id][seat] = conn
     match.bind_agent(seat, joining)  # identity before the welcome that shows it
+    if match.reserved_agents and reserved_seats_claimed(match):
+        # Nothing left to wait for: do not keep the timer (and the match) alive.
+        cancel_reservation_deadline(app_state, match_id)
     if joining is not None:
         logger.info(
             "seat_authenticated",
@@ -521,6 +529,7 @@ async def _play_session(
         )
         _release_slot(app_state, match_id, seat, conn)
         match.bind_agent(seat, None)
+        schedule_reservation_deadline(app_state, match)
         await _close(ws, _CLOSE_SERVER_ERROR, "server_error")
         return
 
@@ -583,6 +592,9 @@ async def _play_session(
                     # WebSocket closed before second seat arrived.
                     _release_slot(app_state, match_id, seat, conn)
                     match.bind_agent(seat, None)  # the next claimant is not this agent
+                    # A reserved seat given up again is awaited again, for a fresh period
+                    # (a no-op if the timer is still running).
+                    schedule_reservation_deadline(app_state, match)
                     logger.info(
                         "seat_disconnected",
                         match_id=match_id,
@@ -605,6 +617,7 @@ async def _play_session(
             return
         conns = MatchConnections(conn0, conn1)
         _get_match_conns(app_state)[match_id] = conns
+        cancel_reservation_deadline(app_state, match_id)  # the match has started
 
         # Spectators that attached before both seats arrived parked in the
         # pending list; fold them in now so they receive the opening broadcasts.

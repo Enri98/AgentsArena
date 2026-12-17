@@ -6,8 +6,10 @@ import {
   ApiKey,
   AuthenticationError,
   type WelcomeBody,
+  SeatSession,
   apiKeyFromEnv,
   checkSeatIsAuthenticated,
+  isInsecureRemote,
 } from "../src/index.ts";
 
 const SECRET = "B".repeat(43);
@@ -78,4 +80,17 @@ test("the client fails closed unless the server proved the seat is the key's age
       assert.ok(!String((error as Error).message).includes(SECRET));
     }
   }
+});
+
+test("a missing players list is an AuthenticationError, not a TypeError", () => {
+  const broken = { ...welcome(), players: undefined } as unknown as WelcomeBody;
+  assert.throws(() => checkSeatIsAuthenticated(broken, 0, new ApiKey(KEY)), AuthenticationError);
+});
+
+test("a key is not sent over plaintext ws:// to a non-local host", async () => {
+  for (const url of ["ws://example.com/x", "http://203.0.113.5/x", "not a url"]) assert.equal(isInsecureRemote(url), true, url);
+  for (const url of ["wss://example.com/x", "ws://127.0.0.1:8080/x", "ws://localhost/x", "ws://[::1]:9/x"]) {
+    assert.equal(isInsecureRemote(url), false, url);
+  }
+  await assert.rejects(SeatSession.connect("ws://example.com/matches/m/play?seat=0", 0, { apiKey: KEY }), AuthenticationError);
 });

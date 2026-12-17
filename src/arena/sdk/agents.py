@@ -20,10 +20,24 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from arena.core.text import strip_controls
 from arena.sdk._identity import ApiKey
 from arena.sdk.errors import AgentApiError, SdkError
 
 _TIMEOUT_S = 15.0
+#: No agent endpoint answers more than a few hundred bytes.
+_MAX_BODY_BYTES = 64 * 1024
+_MAX_MESSAGE_CHARS = 300
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib would resend ``Authorization`` to the new host."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects)
 
 
 @dataclass(frozen=True)
@@ -73,15 +87,25 @@ def _request(
     if bearer is not None:
         headers["Authorization"] = f"Bearer {bearer}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310
+    del headers  # the bearer lives in `req` only
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:  # noqa: S310
-            parsed: dict[str, Any] = json.loads(resp.read())
-            return parsed
+        with _OPENER.open(req, timeout=_TIMEOUT_S) as resp:
+            raw = resp.read(_MAX_BODY_BYTES + 1)
+        if len(raw) > _MAX_BODY_BYTES:
+            raise SdkError("The server's answer is larger than an agent endpoint ever sends.")
+        parsed: dict[str, Any] = json.loads(raw)
+        return parsed
     except urllib.error.HTTPError as exc:
         status = exc.code
+        if 300 <= status < 400:
+            # Following would hand the credential to whatever the server names.
+            raise AgentApiError(
+                status, "redirect", "The server redirected the request; not following it."
+            ) from None
         try:
-            err = json.loads(exc.read())["error"]
-            code, message = str(err["code"]), str(err["message"])
+            err = json.loads(exc.read(_MAX_BODY_BYTES))["error"]
+            code = strip_controls(str(err["code"]), limit=64)
+            message = strip_controls(str(err["message"]), limit=_MAX_MESSAGE_CHARS)
         except Exception:  # noqa: BLE001 - an error body that is not ours
             code, message = "http_error", "The server answered with an error."
         raise AgentApiError(status, code, message) from None

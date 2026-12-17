@@ -178,6 +178,8 @@ async def connect(
     *,
     resume_token: str | None = None,
     api_key: ApiKeyArg = None,
+    api_key_server: str | None = None,
+    allow_insecure_key: bool = False,
 ) -> tuple[dict[str, Any], Any]:
     """Connect to an arena.server and play a full match via the choose() callback.
 
@@ -196,6 +198,11 @@ async def connect(
         reads ``ARENA_API_KEY``; ``False`` plays anonymously. With a key the call
         fails closed (``AuthenticationError``) unless the server proves it verified
         the seat as that agent (protocol §8.1.1). The key is never logged or shown.
+    api_key_server:
+        Pin: the key goes only to this server (default: ``ARENA_API_KEY_SERVER`` if set).
+    allow_insecure_key:
+        Allow sending the key over plaintext ``ws://`` to a non-loopback host. Off by
+        default: ``ARENA_API_KEY`` is read implicitly, so use ``wss://`` and pin the server.
 
     Returns
     -------
@@ -209,7 +216,12 @@ async def connect(
     AuthenticationError: a key was set but the seat is not verifiably that agent.
     """
     async with await Session.connect(
-        url, seat, resume_token=resume_token, api_key=api_key
+        url,
+        seat,
+        resume_token=resume_token,
+        api_key=api_key,
+        api_key_server=api_key_server,
+        allow_insecure_key=allow_insecure_key,
     ) as session:
         return await _run_session(session, choose)
 

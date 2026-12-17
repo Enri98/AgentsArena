@@ -467,7 +467,9 @@ The server checks a `hello` in a fixed order; §9 gives it.
     match_aborted`; parked spectators are closed `1000 match_over`; `GET /matches/{id}` shows
     `lifecycle: "aborted"`, and a later `hello` is refused `4410 match_over`. A match with no
     reserved seat has no such deadline (it is evicted after an hour, §13). A match whose reserved
-    seats are all held when the deadline passes is untouched.
+    seats are all held when the deadline passes is untouched. The timer is dropped as soon as every
+    reserved seat is held or the match starts; a reserved seat given up again before the start
+    arms it again for a full period.
   - **Self-play is allowed.** One agent may hold both seats of a match (reserve both for it, or
     join both with its key). A ratings system must exclude such matches: both
     `players[i].agent.agent_id` are equal.
@@ -493,7 +495,9 @@ The server checks a `hello` in a fixed order; §9 gives it.
   MCP server (environment only, sent only to the server named in `ARENA_API_KEY_SERVER`, stdio
   only) all follow this rule and keep the key out of logs, errors and `repr`. A key must travel
   only to the server it was issued for: a client whose server URL comes from untrusted input
-  (an LLM tool argument) must not attach a key to an arbitrary one.
+  (an LLM tool argument) must not attach a key to an arbitrary one. A client must also refuse to
+  send a key over plaintext `ws://` to a non-loopback host, never follow an HTTP redirect with a
+  credential, and strip control characters from any name it prints from a transcript.
 
 ### 8.2 `welcome` (server → client, the answer to `hello`)
 

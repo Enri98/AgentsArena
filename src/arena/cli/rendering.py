@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from arena.cli.games import CLI_GAME_ADAPTERS
+from arena.core.text import strip_controls
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -87,15 +88,21 @@ def _render_players(status: Mapping[str, Any]) -> str:
     lines: list[str] = []
     for player in status["players"]:
         seat = player["seat"]
-        label = player.get("label") or player["player_id"]
+        # A transcript can come from anywhere: nothing in it may drive the terminal.
+        label = strip_controls(str(player.get("label") or "")) or strip_controls(
+            str(player["player_id"])
+        )
         agent = player.get("agent")
         if agent:
             # The server's name for the agent, with its id: names are not unique.
-            label = f"{agent['display_name']} [{agent['agent_id']}]"
+            label = (
+                f"{strip_controls(str(agent['display_name']))} "
+                f"[{strip_controls(str(agent['agent_id']))}]"
+            )
         marker = ""
         if lifecycle == "running" and current_seat == seat:
             marker = f" {CYAN}*{RESET}"
-        lines.append(f"  Seat {seat}: {label} ({player['player_id']}){marker}")
+        lines.append(f"  Seat {seat}: {label} ({strip_controls(str(player['player_id']))}){marker}")
     return "\n".join(lines)
 
 

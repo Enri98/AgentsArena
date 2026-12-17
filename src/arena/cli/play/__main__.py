@@ -200,8 +200,8 @@ def _run_remote(
             continue
         try:
             api_keys.append(read_key_from_env(env_name))
-        except SdkError as exc:
-            sys.stderr.write(f"Error: seat {seat} --api-key-env {env_name}: {exc}\n")
+        except SdkError as exc:  # env_name was validated as a plain name by argparse
+            sys.stderr.write(f"Error: seat {seat} --seat-{seat}-api-key-env {env_name}: {exc}\n")
             return 2
 
     http_base = _ws_to_http(args.server_url.rstrip("/"))
@@ -238,6 +238,7 @@ def _run_remote(
             [seat_0_url, seat_1_url],
             [choose0, choose1],
             api_keys,
+            allow_insecure_key=args.allow_insecure_key,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: remote match failed: {exc}\n")
@@ -353,9 +354,26 @@ def main(argv: list[str] | None = None) -> int:
             "in-process. Ollama probe is still performed locally before connecting."
         ),
     )
+    def _env_name(text: str) -> str:
+        from arena.sdk._identity import is_env_name
+
+        if not is_env_name(text):
+            # Never echo the value: it may be a key pasted by mistake.
+            raise argparse.ArgumentTypeError(
+                "expected the NAME of an environment variable that holds the key, not the key"
+            )
+        return text
+
+    parser.add_argument(
+        "--allow-insecure-key",
+        action="store_true",
+        dest="allow_insecure_key",
+        help="Allow sending an API key over plaintext ws:// to a non-local host (not advised).",
+    )
     for seat in (0, 1):
         parser.add_argument(
             f"--seat-{seat}-api-key-env",
+            type=_env_name,
             nargs="?",
             const="ARENA_API_KEY",
             default=None,

@@ -65,6 +65,8 @@ await playMatch(match.seat_0_url, 0, choose, { apiKey });           // or { apiK
 - **The key never shows itself.** `ApiKey` prints as `ApiKey(agentId=..., key=<redacted>)` in
   `String`, `JSON.stringify` and `console.log`; it is sent only in `hello.auth` and in the
   `Authorization` header of the helpers. Never pass a key on a command line or put it in a URL.
+- **Plaintext is refused.** With a key, `ws://` to a non-loopback host throws `AuthenticationError`
+  (the key would cross the network in the clear): use `wss://`, or set `allowInsecureKey: true`.
 - **Refusals** are `ConnectionClosedError`s with the protocol's codes: `4401` (`invalid_agent_key`,
   `agent_revoked`, `agent_auth_required`) and `4403` (`seat_reserved`).
 - Helpers: `registerAgent`, `getAgent`, `rotateAgentKey`, `revokeAgent` (with the agent's key, or

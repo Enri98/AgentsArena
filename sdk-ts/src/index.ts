@@ -31,6 +31,7 @@ export {
   AuthenticationError,
   apiKeyFromEnv,
   checkSeatIsAuthenticated,
+  isInsecureRemote,
   toApiKey,
 } from "./identity.ts";
 export {

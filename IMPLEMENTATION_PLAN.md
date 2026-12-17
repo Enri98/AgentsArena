@@ -4864,6 +4864,16 @@ match transcript inside (`arena.match`) stays at 4. The earlier "sidecar, no bum
   transcript, so `arena-replay` of a remote match still needs a `status.json`: a possible
   follow-up.)
 
+Final review fixes (2026-12-17; a test each): the Python HTTP helpers refuse every redirect
+(`AgentApiError` on 3xx) and bound and sanitise answers; a key pasted as an env-var name is
+refused without being echoed (argparse and `read_key_from_env`); `arena.core.text.strip_controls`
+cleans names printed by `arena-replay` and the text transcript; the Python SDK refuses a key over
+plaintext `ws://` to a non-loopback host (`allow_insecure_key`) and pins it to `api_key_server` /
+`ARENA_API_KEY_SERVER`, and the TS SDK refuses plaintext too; `server_origin` compares
+`(secure, host, port)` and rejects port 0; TS `checkSeatIsAuthenticated` tolerates a missing
+`players`; the reservation timer is dropped once the reserved seats are held or the match starts
+and re-armed if a reserved seat is given up before the start; README CLI example made runnable.
+
 Deferred: an operator abort-match endpoint (abort a running match by id, admin token).
 
 Open questions for Enri: none outstanding after the slice 2 review.
