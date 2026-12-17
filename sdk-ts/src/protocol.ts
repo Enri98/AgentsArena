@@ -1,14 +1,14 @@
 /**
- * AgentsArena wire protocol types (docs/NETWORK_PROTOCOL.md), schema_version 4.
+ * AgentsArena wire protocol types (docs/NETWORK_PROTOCOL.md), schema_version 5.
  *
  * Game-specific payloads (observations, actions, states, events) are plain
  * JSON: their shape is each game's, published as JSON Schema at `GET /games`
  * and `GET /schemas/payloads`.
  */
 
-export const WIRE_SCHEMA_VERSION = 4;
+export const WIRE_SCHEMA_VERSION = 5;
 /** Versions this client reads. The server serves only its own (section 7). */
-export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [4];
+export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [5];
 export const CLIENT_NAME = "arena-sdk-ts";
 export const CLIENT_VERSION = "0.2.0";
 
@@ -24,10 +24,18 @@ export interface Envelope<T extends string = string, P = unknown> {
   payload: P;
 }
 
+/** The verified agent in a seat (v5). Public information. */
+export interface AgentInfo {
+  agent_id: string;
+  display_name: string;
+}
+
 export interface PlayerInfo {
   player_id: string;
   label: string | null;
   seat: number;
+  /** v5: null for an anonymous seat; absent from a pre-v5 server. */
+  agent?: AgentInfo | null;
 }
 
 /** A runtime transcript (section 17): what `match_finished` and friends carry. */
@@ -36,7 +44,7 @@ export interface RuntimeTranscript {
   game_id: string;
   schema_version: number;
   lifecycle: "created" | "running" | "finished" | "aborted";
-  players: { player_id: string; seat: number; label: string | null }[];
+  players: { player_id: string; seat: number; label: string | null; agent?: AgentInfo | null }[];
   events: { event_scope: "runtime"; event_type: string; payload: JsonObject }[];
   abort: AbortInfo | null;
   match_transcript: MatchTranscript | null;

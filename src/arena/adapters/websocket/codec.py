@@ -40,11 +40,11 @@ from arena.adapters.websocket.errors import SchemaVersionMismatch, WireDecodeErr
 # outstanding to several seats at once, and a committed turn can be a joint
 # turn (an `actions` map, no single seat or action) in turn_committed and in
 # every transcript.
-WIRE_SCHEMA_VERSION = 4
+WIRE_SCHEMA_VERSION = 5
 
 #: Versions this build can decode. Older clients' messages are still valid, so
 #: there is no reason to refuse to read them.
-SUPPORTED_WIRE_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4)
+SUPPORTED_WIRE_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4, 5)
 
 
 def dumps(envelope: WireEnvelope) -> str:

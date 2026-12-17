@@ -11,12 +11,32 @@ from arena.runtime.ids import MatchId
 
 
 @dataclass(frozen=True)
+class AgentRef:
+    """Who holds a seat, when the server verified it (Phase 43).
+
+    Public information: both fields are shown to every viewer. The runtime only
+    carries it; authenticating an agent is ``arena.server``'s business.
+    """
+
+    agent_id: str
+    display_name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.agent_id, str) or not self.agent_id:
+            raise InvalidPlayerRecord("agent_id must be a non-empty string")
+        if not isinstance(self.display_name, str) or not self.display_name:
+            raise InvalidPlayerRecord("display_name must be a non-empty string")
+
+
+@dataclass(frozen=True)
 class PlayerRecord:
     """Runtime-owned player metadata paired with an assigned seat."""
 
     player_id: str
     seat: Seat
     label: str | None = None
+    #: The verified agent in this seat, if the server authenticated one.
+    agent: AgentRef | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.player_id, str):
@@ -32,6 +52,9 @@ class PlayerRecord:
 
         if self.label is not None and not self.label.strip():
             raise InvalidPlayerRecord("label must not be empty when provided")
+
+        if self.agent is not None and not isinstance(self.agent, AgentRef):
+            raise InvalidPlayerRecord("agent must be an AgentRef when provided")
 
 
 class RuntimeLifecycle(StrEnum):
@@ -186,6 +209,7 @@ class PolicyDecided(RuntimeEvent):
 
 
 __all__ = [
+    "AgentRef",
     "AbortMetadata",
     "AbortReason",
     "MatchAborted",

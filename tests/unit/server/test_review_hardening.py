@@ -223,7 +223,7 @@ def test_repeated_spectator_attaches_reuse_the_serialised_welcome(
     app = create_app(rate_limiter=RateLimiter.unlimited())
     spectator_hello = (
         '{"type": "spectator_hello", "schema_version": 3, "payload": '
-        '{"client_name": "t", "client_version": "0", "supported_schema_versions": [4]}}'
+        '{"client_name": "t", "client_version": "0", "supported_schema_versions": [5]}}'
     )
     with TestClient(app) as client:
         match_id = client.post("/matches", json=_MATCH).json()["match_id"]
@@ -500,7 +500,7 @@ def test_a_non_full_view_cannot_carry_an_abort_cause_message() -> None:
     payload = {
         "match_id": "m",
         "game_id": "liarsdice",
-        "schema_version": 4,
+        "schema_version": 5,
         "lifecycle": "aborted",
         "players": [],
         "events": [],

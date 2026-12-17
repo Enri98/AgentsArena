@@ -7,12 +7,13 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from typing import Any
 
 from arena.core.exceptions import ArenaCoreError
 from arena.core.exceptions import UnknownGame as CoreUnknownGame
 from arena.core.registry import GameRegistry
-from arena.runtime.models import PlayerRecord
+from arena.runtime.models import AgentRef, PlayerRecord
 from arena.runtime.session import Arena, MatchSession
 from arena.server.config import (
     MATCH_MAX_AGE_S,
@@ -38,6 +39,11 @@ class Match:
     per_action_retry_budget: int
     disconnect_grace_ms: int
     created_at: float
+    # Phase 43: seat -> the agent a seat was reserved for at creation (only that
+    # agent may take it), and seat -> the agent whose key the server verified for
+    # the seat's current holder. A seat in neither is open and anonymous.
+    reserved_agents: dict[int, str] = field(default_factory=dict)
+    seat_agents: dict[int, AgentRef] = field(default_factory=dict)
     # Phase 32: resume tokens rotated on every welcome/reconnect.
     # seat → current valid token; set by send_welcome before being sent to the client.
     resume_tokens: dict[int, str] = field(default_factory=dict)
@@ -52,6 +58,36 @@ class Match:
     # Set by run_match while it runs. A match is never evicted while its driver
     # is still storing and sending its result.
     driver_active: bool = False
+
+    def bind_agent(self, seat: int, agent: AgentRef | None) -> None:
+        """Record who holds ``seat`` (a verified agent, or ``None`` for anonymous).
+
+        Called at a fresh join, before the match starts, and when a seat is given
+        up before it starts, so a seat's next claimant never inherits the last
+        one's identity. The runtime session carries it, so every status and
+        transcript built from the session shows it (public information).
+        """
+
+        existing = next((p for p in self.players if p.seat == seat), None)
+        if existing is None and agent is None:
+            self.seat_agents.pop(seat, None)
+            return
+        updated = (
+            dc_replace(existing, agent=agent)
+            if existing is not None
+            else PlayerRecord(player_id=f"p{seat}", seat=seat, agent=agent)
+        )
+        players = tuple(
+            sorted(
+                [p for p in self.players if p.seat != seat] + [updated], key=lambda p: p.seat
+            )
+        )
+        self.players = players
+        self.session = dc_replace(self.session, players=players)
+        if agent is None:
+            self.seat_agents.pop(seat, None)
+        else:
+            self.seat_agents[seat] = agent
 
 
 _TERMINAL_LIFECYCLES = frozenset({"finished", "aborted"})
@@ -96,6 +132,7 @@ class MatchRegistry:
         per_turn_deadline_ms: int,
         per_action_retry_budget: int,
         disconnect_grace_ms: int,
+        reserved_agents: dict[int, str] | None = None,
     ) -> Match:
         """Validate inputs, build a MatchSession, and register the Match."""
 
@@ -161,6 +198,7 @@ class MatchRegistry:
             per_action_retry_budget=per_action_retry_budget,
             disconnect_grace_ms=disconnect_grace_ms,
             created_at=self._now(),
+            reserved_agents=dict(reserved_agents or {}),
         )
         match.activity_at = match.created_at
 

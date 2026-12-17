@@ -44,6 +44,7 @@ async def play_scripted(
     choose: Callable[[ObservationRequestPayload], dict[str, Any]],
     *,
     frames: list[str] | None = None,
+    auth: Any = None,
 ) -> tuple[dict[str, Any], RuntimeTranscriptPayload]:
     """Drive one seat's side of a match from handshake to match_finished.
 
@@ -65,6 +66,8 @@ async def play_scripted(
         Callable that maps an `ObservationRequestPayload` to a raw action dict.
     frames:
         If given, every raw text frame this seat receives is appended to it.
+    auth:
+        The ``hello.auth`` to send (``{"type": "agent_key", "key": ...}``), or None.
     """
     from arena.adapters.in_process import ActionResponsePayload
     from arena.adapters.websocket.envelope import (
@@ -82,8 +85,8 @@ async def play_scripted(
         payload=HelloBody(
             client_name="integration-test",
             client_version="0.1.0",
-            supported_schema_versions=[1, 2, 3, 4],
-            auth=None,
+            supported_schema_versions=[1, 2, 3, 4, 5],
+            auth=auth,
             requested_seat=seat,
             resume_token=None,
         ),

@@ -46,7 +46,7 @@ import json
 import secrets as _secrets
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any
@@ -78,6 +78,7 @@ from arena.adapters.websocket import (
 from arena.adapters.websocket.errors import WireProtocolError
 from arena.adapters.websocket.messages import (
     ActionRejectedBody,
+    AgentInfoBody,
     ErrorBody,
     MatchAbortedBody,
     MatchFinishedBody,
@@ -108,6 +109,7 @@ from arena.runtime.models import (
     AbortMetadata,
     AbortReason,
     MatchFinished,
+    PlayerRecord,
     RuntimeLifecycle,
     TurnAccepted,
 )
@@ -318,7 +320,9 @@ async def send_spectator_welcome(
     # are built once. Serialising a long match's welcome is linear in its
     # length (about 200 ms at the turn cap), and a client looping attach and
     # detach made every match on the server pay that on the event loop.
-    key = (turn_count, session.lifecycle.value)
+    # Identities can change before the match starts (a seat is claimed or left).
+    identities = tuple(sorted((seat, ref.agent_id) for seat, ref in match.seat_agents.items()))
+    key = (turn_count, session.lifecycle.value, identities)
     cached = _SPECTATOR_WELCOMES.get(match.match_id)
     if cached is not None and cached[0] == key:
         _SPECTATOR_WELCOMES.move_to_end(match.match_id)
@@ -361,9 +365,24 @@ def _make_resume_token() -> str:
 
 
 def _build_player_info(match: "Match") -> list[PlayerInfoBody]:
+    return _player_infos(match.players)
+
+
+def _player_infos(players: Sequence[PlayerRecord]) -> list[PlayerInfoBody]:
+    """Players as the wire shows them to every viewer. An agent's identity is public."""
+
     return [
-        PlayerInfoBody(player_id=p.player_id, label=p.label, seat=p.seat)
-        for p in match.players
+        PlayerInfoBody(
+            player_id=p.player_id,
+            label=p.label,
+            seat=p.seat,
+            agent=(
+                None
+                if p.agent is None
+                else AgentInfoBody(agent_id=p.agent.agent_id, display_name=p.agent.display_name)
+            ),
+        )
+        for p in players
     ]
 
 
@@ -406,6 +425,7 @@ def _build_match_state_body(
         turn_count=turn_count,
         result=final_result(session) if override_lifecycle is None else None,
         abort=abort_dict,
+        players=_player_infos(session.players),
     )
 
 
@@ -450,7 +470,8 @@ _VIEW_TRANSCRIPTS_MAX = 12
 
 #: The latest serialised spectator welcome per match, keyed by the point it was
 #: built at: ``match_id -> ((turn_count, lifecycle), text)``. Bounded LRU.
-_SPECTATOR_WELCOMES: "OrderedDict[str, tuple[tuple[int, str], str]]" = OrderedDict()
+_SpectatorWelcomeKey = tuple[int, str, tuple[tuple[int, str], ...]]
+_SPECTATOR_WELCOMES: "OrderedDict[str, tuple[_SpectatorWelcomeKey, str]]" = OrderedDict()
 _SPECTATOR_WELCOMES_MAX = 16
 
 
@@ -2117,6 +2138,7 @@ async def send_welcome(
         players=players,
         match_config=match_config_dict,
         transcript=transcript,
+        authenticated=conn.seat in match.seat_agents,
     )
     env = WelcomeEnvelope(
         schema_version=WIRE_SCHEMA_VERSION,

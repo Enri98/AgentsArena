@@ -41,6 +41,15 @@ MSG_SPECTATOR_WELCOME: Final = "spectator_welcome"
 # ---------------------------------------------------------------------------
 
 
+class AgentInfoBody(BaseModel):
+    """The verified agent in a seat (Phase 43). Public: seats and spectators see it."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    agent_id: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+
+
 class PlayerInfoBody(BaseModel):
     """Minimal player identity used inside welcome and match_state bodies."""
 
@@ -49,6 +58,9 @@ class PlayerInfoBody(BaseModel):
     player_id: str = Field(min_length=1)
     label: str | None = None
     seat: int = Field(ge=0)
+    #: v5: the agent whose key the server verified for this seat; null for an
+    #: anonymous seat.
+    agent: AgentInfoBody | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +74,9 @@ class HelloBody(BaseModel):
     client_name: str = Field(min_length=1)
     client_version: str = Field(min_length=1)
     supported_schema_versions: list[int] = Field(min_length=1)
-    auth: Any = None
+    #: v5: ``{"type": "agent_key", "key": "aa_..."}`` proves an agent identity. A
+    #: secret: kept out of ``repr`` so no log line or traceback can show it.
+    auth: Any = Field(default=None, repr=False)
     requested_seat: int = Field(ge=0)
     resume_token: str | None = None
 
@@ -92,6 +106,10 @@ class WelcomeBody(BaseModel):
     #: Phase 38: on a reconnect, the seat's transcript so far (protocol §11).
     #: Null on a first connect, before the match has started.
     transcript: RuntimeTranscriptPayload | None = None
+    #: v5: true when this connection's seat identity was verified from the
+    #: ``hello.auth`` of this very handshake (``players[seat].agent`` is then the
+    #: verified agent). A client that sent a key must fail closed unless it is true.
+    authenticated: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +129,10 @@ class MatchStateBody(BaseModel):
     acting_seats: list[int] | None = None
     result: dict[str, Any] | None = None
     abort: dict[str, Any] | None = None
+    #: v5: who holds each seat now, so a seat that joined first learns its
+    #: opponent's verified agent when the match starts. Public, the same for every
+    #: viewer. Null from a server that predates it.
+    players: list[PlayerInfoBody] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +308,7 @@ __all__: Sequence[str] = [
     "MatchStateBody",
     "ObservationRequestBody",
     "PingBody",
+    "AgentInfoBody",
     "PlayerInfoBody",
     "PongBody",
     "SpectatorHelloBody",

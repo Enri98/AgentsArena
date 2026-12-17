@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from arena.core.simultaneous import acting_seats
+from arena.server.agent_access import store_call
+from arena.server.agent_keys import is_valid_agent_id
 from arena.server.config import (
     DEFAULT_DISCONNECT_GRACE_MS,
     DEFAULT_PER_ACTION_RETRY_BUDGET,
@@ -55,6 +57,9 @@ class PlayerSpec(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     label: str | None = Field(default=None, max_length=MAX_PLAYER_LABEL_CHARS)
+    #: Phase 43: reserve this seat for one agent; only a hello that authenticates
+    #: as it may take the seat. Checked against the agent store at creation.
+    agent_id: str | None = Field(default=None, max_length=64)
 
 
 class CreateMatchRequest(BaseModel):
@@ -194,6 +199,23 @@ async def create_match_handler(request: Request) -> JSONResponse:
 
     registry: MatchRegistry = request.app.state.match_registry
 
+    reserved: dict[int, str] = {}
+    for index, spec in enumerate(body.players):
+        if spec.agent_id is None:
+            continue
+        agent = (
+            await store_call(request.app.state.agent_store.get, spec.agent_id)
+            if is_valid_agent_id(spec.agent_id)
+            else None
+        )
+        if agent is None or agent.revoked:
+            return _error_response(
+                400,
+                "invalid_request",
+                f"players[{index}].agent_id is not a registered, active agent.",
+            )
+        reserved[index] = agent.agent_id
+
     try:
         match = registry.create(
             game_id=body.game_id,
@@ -202,6 +224,7 @@ async def create_match_handler(request: Request) -> JSONResponse:
             per_turn_deadline_ms=body.per_turn_deadline_ms,
             per_action_retry_budget=body.per_action_retry_budget,
             disconnect_grace_ms=body.disconnect_grace_ms,
+            reserved_agents=reserved,
         )
     except UnknownGame as exc:
         return _error_response(400, exc.error_code, exc.message)
@@ -270,7 +293,16 @@ def get_match(match_id: str, request: Request) -> JSONResponse:
             current_seat = seats[0] if len(seats) == 1 else None
 
     players_out = [
-        {"player_id": p.player_id, "label": p.label, "seat": p.seat}
+        {
+            "player_id": p.player_id,
+            "label": p.label,
+            "seat": p.seat,
+            "agent": (
+                None
+                if p.agent is None
+                else {"agent_id": p.agent.agent_id, "display_name": p.agent.display_name}
+            ),
+        }
         for p in match.players
     ]
 

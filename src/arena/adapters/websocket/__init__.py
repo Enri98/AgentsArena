@@ -36,6 +36,7 @@ from arena.adapters.websocket.errors import (
 from arena.adapters.websocket.messages import (
     ActionRejectedBody,
     ActionResponseBody,
+    AgentInfoBody,
     ErrorBody,
     HelloBody,
     MatchAbortedBody,
@@ -69,6 +70,7 @@ __all__: Sequence[str] = [
     "ObservationRequestEnvelope",
     "PingBody",
     "PingEnvelope",
+    "AgentInfoBody",
     "PlayerInfoBody",
     "PongBody",
     "PongEnvelope",

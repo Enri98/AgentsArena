@@ -21,6 +21,9 @@ from arena.adapters.websocket import (
 )
 from arena.adapters.websocket.errors import SchemaVersionMismatch, WireProtocolError
 from arena.adapters.websocket.messages import ErrorBody
+from arena.runtime.models import AgentRef
+from arena.server.agent_access import AgentStoreUnavailable, store_call
+from arena.server.agent_keys import ParsedKey, parse_api_key, verify_secret
 from arena.server.config import HEARTBEAT_MAX_MISSES, HELLO_TIMEOUT_S, REJECT_LINGER_S
 from arena.server.errors import MatchNotFound
 from arena.server.rate_limits import (
@@ -56,11 +59,13 @@ router = APIRouter()
 _CLOSE_SCHEMA_MISMATCH = 4400
 _CLOSE_UNAUTHORIZED = 4401
 _CLOSE_UNSUPPORTED_ENDPOINT = 4404
+_CLOSE_SEAT_RESERVED = 4403
 _CLOSE_SEAT_TAKEN = 4409
 _CLOSE_MATCH_NOT_FOUND = 4410
 _CLOSE_MALFORMED = 4422
 _CLOSE_RATE_LIMITED = CLOSE_RATE_LIMITED
 _CLOSE_SERVER_ERROR = 4500
+_CLOSE_TRY_AGAIN_LATER = 1013
 
 
 # ── Per-match seat-slot tracking ──────────────────────────────────────────
@@ -167,6 +172,116 @@ class _MatchSlot:
         if self._limiter is not None and self._held:
             self._limiter.release_match_slot(match_id=self._match_id, spectator=self._spectator)
             self._held = False
+
+
+# ---------------------------------------------------------------------------
+# Agent authentication (Phase 43)
+# ---------------------------------------------------------------------------
+
+
+def _parse_hello_auth(auth: Any) -> ParsedKey | None:
+    """The key inside ``hello.auth`` (``{"type": "agent_key", "key": "aa_..."}``)."""
+
+    if isinstance(auth, dict) and auth.get("type") == "agent_key":
+        return parse_api_key(auth.get("key"))
+    return None
+
+
+async def _verify_hello_auth(ws: WebSocket, hello: Any) -> tuple[bool, str | None, str | None]:
+    """Verify ``hello.auth``. Returns ``(ok, agent_id, display_name)``.
+
+    ``(True, None, None)`` when the hello carries no auth. On failure the socket is
+    closed here and ``ok`` is false. Every failure to authenticate is the same close
+    (``4401 invalid_agent_key``, whether the agent is unknown or the secret wrong),
+    except a verified key of a revoked agent. The attempt is reserved against the
+    failure caps before the store is read and refunded on success.
+    """
+
+    auth = hello.auth
+    if auth is None:
+        return True, None, None
+    state = ws.app.state
+    parsed = _parse_hello_auth(auth)
+    if parsed is None:
+        logger.warning("agent_auth_failed", schema_version=1, route="ws_play", agent_id=None)
+        await _close(ws, _CLOSE_UNAUTHORIZED, "invalid_agent_key")
+        return False, None, None
+    limiter: RateLimiter | None = getattr(state, "rate_limiter", None)
+    ticket = None
+    if limiter is not None:
+        try:
+            ticket = limiter.reserve_agent_key_attempt(
+                ip=_client_ip(ws), agent_id=parsed.agent_id
+            )
+        except RateLimitExceeded as exc:
+            await _close(ws, _CLOSE_RATE_LIMITED, exc.scope)
+            return False, None, None
+    try:
+        record = await store_call(state.agent_store.get, parsed.agent_id)
+    except AgentStoreUnavailable:
+        await _close(ws, _CLOSE_TRY_AGAIN_LATER, "agent_store_unavailable")
+        return False, None, None
+    if record is None or not verify_secret(parsed.secret, record.key_hash):
+        logger.warning(
+            "agent_auth_failed", schema_version=1, route="ws_play", agent_id=parsed.agent_id
+        )
+        await _close(ws, _CLOSE_UNAUTHORIZED, "invalid_agent_key")
+        return False, None, None
+    if limiter is not None and ticket is not None:
+        limiter.refund(ticket)
+    if record.revoked:
+        await _close(ws, _CLOSE_UNAUTHORIZED, "agent_revoked")
+        return False, None, None
+    return True, record.agent_id, record.display_name
+
+
+async def _authenticate_join(
+    ws: WebSocket, match: Match, seat: int, hello: Any
+) -> tuple[bool, AgentRef | None]:
+    """Authenticate a fresh join: ``(admitted, agent)``, ``agent`` ``None`` for an
+    anonymous seat. When not admitted the socket was closed here.
+
+    Checked before the match's slot is claimed. A seat reserved for an agent refuses
+    both another agent and an anonymous client with the same close, so a probe
+    cannot tell "wrong agent" from "no key".
+    """
+
+    ok, agent_id, display_name = await _verify_hello_auth(ws, hello)
+    if not ok:
+        return False, None
+    reserved = match.reserved_agents.get(seat)
+    if reserved is not None and agent_id != reserved:
+        await _close(ws, _CLOSE_SEAT_RESERVED, "seat_reserved")
+        return False, None
+    if agent_id is None:
+        if getattr(ws.app.state, "require_agent_auth", False):
+            await _close(ws, _CLOSE_UNAUTHORIZED, "agent_auth_required")
+            return False, None
+        return True, None
+    assert display_name is not None
+    return True, AgentRef(agent_id=agent_id, display_name=display_name)
+
+
+async def _authenticate_resume(ws: WebSocket, match: Match, seat: int, hello: Any) -> bool:
+    """A resume of an authenticated seat needs the same agent's current, valid key.
+
+    The resume token alone is not enough: it is the second factor, not the first.
+    A seat held anonymously resumes with its token as before.
+    """
+
+    ok, agent_id, _ = await _verify_hello_auth(ws, hello)
+    if not ok:
+        return False
+    bound = match.seat_agents.get(seat)
+    if bound is None:
+        return True
+    if agent_id is None:
+        await _close(ws, _CLOSE_UNAUTHORIZED, "agent_auth_required")
+        return False
+    if agent_id != bound.agent_id:
+        await _close(ws, _CLOSE_UNAUTHORIZED, "invalid_agent_key")
+        return False
+    return True
 
 
 async def _receive_hello(ws: WebSocket) -> str | None:
@@ -316,6 +431,7 @@ async def _play_session(
             hello.resume_token,
             app_state,
             hello.supported_schema_versions,
+            hello,
         )
         return
 
@@ -346,6 +462,12 @@ async def _play_session(
         await _close(ws, _CLOSE_SCHEMA_MISMATCH, "schema_version_mismatch")
         return
 
+    # 6'. Phase 43: who is joining. Before the slot is claimed, so a socket that
+    # fails to authenticate holds nothing.
+    admitted, joining = await _authenticate_join(ws, match, seat, hello)
+    if not admitted:
+        return
+
     # 6a. Section 13: a seat slot is claimed only by a valid hello. (A resume
     # with a valid token is exempt: a seat's own reconnect is never refused
     # for the match's connection count.)
@@ -367,6 +489,15 @@ async def _play_session(
     # 8. Register the connection and send welcome.
     conn = SeatConnection(websocket=ws, seat=seat)
     seat_slots[match_id][seat] = conn
+    match.bind_agent(seat, joining)  # identity before the welcome that shows it
+    if joining is not None:
+        logger.info(
+            "seat_authenticated",
+            match_id=match_id,
+            seat=seat,
+            schema_version=1,
+            agent_id=joining.agent_id,
+        )
 
     try:
         await send_welcome(conn, match)
@@ -379,6 +510,7 @@ async def _play_session(
             error=str(exc),
         )
         _release_slot(app_state, match_id, seat, conn)
+        match.bind_agent(seat, None)
         await _close(ws, _CLOSE_SERVER_ERROR, "server_error")
         return
 
@@ -440,6 +572,7 @@ async def _play_session(
                 if result is None:
                     # WebSocket closed before second seat arrived.
                     _release_slot(app_state, match_id, seat, conn)
+                    match.bind_agent(seat, None)  # the next claimant is not this agent
                     logger.info(
                         "seat_disconnected",
                         match_id=match_id,
@@ -519,6 +652,7 @@ async def _handle_reconnect(
     resume_token: str,
     app_state: Any,
     supported_schema_versions: list[int],
+    hello: Any,
 ) -> None:
     """Handle a reconnecting client presenting a valid resume_token.
 
@@ -548,6 +682,10 @@ async def _handle_reconnect(
     # transcript in the current wire shape.
     if WIRE_SCHEMA_VERSION not in supported_schema_versions:
         await _close(ws, _CLOSE_SCHEMA_MISMATCH, "schema_version_mismatch")
+        return
+
+    # Phase 43: a seat held by an authenticated agent resumes only for that agent.
+    if not await _authenticate_resume(ws, match, seat, hello):
         return
 
     # Build new SeatConnection and send welcome.
