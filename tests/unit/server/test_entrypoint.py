@@ -161,6 +161,8 @@ def test_an_unopenable_store_is_a_usage_error(monkeypatch: pytest.MonkeyPatch, t
 
 # ── Phase 43 Slice 1: agent identity configuration ─────────────────────────
 
+TOKEN = "kQ3vXw9Lr2Zt8NbYh5Pd7UcAe1GjSm4F"  # not a secret: a test value
+
 _AGENT_ENV = (
     "ARENA_AGENT_REGISTRATION",
     "ARENA_AGENT_STORE",
@@ -189,7 +191,7 @@ def test_flags_and_environment_configure_agents(monkeypatch: pytest.MonkeyPatch,
     from arena.server.agent_store import SqliteAgentStore
 
     _clean_agent_env(monkeypatch)
-    token = "t" * 40
+    token = TOKEN
     monkeypatch.setenv("ARENA_ADMIN_TOKEN", token)
     monkeypatch.setenv("ARENA_MAX_AGENTS", "7")
     path = tmp_path / "agents.sqlite3"
@@ -209,7 +211,7 @@ def test_flags_and_environment_configure_agents(monkeypatch: pytest.MonkeyPatch,
 def test_registration_mode_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     _clean_agent_env(monkeypatch)
     monkeypatch.setenv("ARENA_AGENT_REGISTRATION", "operator")
-    monkeypatch.setenv("ARENA_ADMIN_TOKEN", "t" * 40)
+    monkeypatch.setenv("ARENA_ADMIN_TOKEN", TOKEN)
     assert _run_main(monkeypatch, [])["app"].state.agent_registration == "operator"
 
 
@@ -263,7 +265,7 @@ def test_the_admin_token_is_not_logged_at_startup(monkeypatch: pytest.MonkeyPatc
     recorder = _Recorder()
     monkeypatch.setattr(structlog, "get_logger", lambda *a, **k: recorder)
     _clean_agent_env(monkeypatch)
-    token = "secret-operator-token-" + "z" * 24
+    token = "secret-operator-token-" + "z9Qx" * 6
     monkeypatch.setenv("ARENA_ADMIN_TOKEN", token)
     _run_main(monkeypatch, [])
     config = [fields for event, fields in recorder.calls if event == "server_config"]
@@ -271,3 +273,45 @@ def test_the_admin_token_is_not_logged_at_startup(monkeypatch: pytest.MonkeyPatc
     assert config[0]["admin_token_configured"] is True
     assert config[0]["agent_registration"] == "open"
     assert token not in str(recorder.calls)
+
+
+def test_the_agent_store_follows_the_transcript_stores_data_location(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from arena.server.agent_store import MemoryAgentStore, SqliteAgentStore
+
+    _clean_agent_env(monkeypatch)
+    monkeypatch.delenv("ARENA_TRANSCRIPT_STORE", raising=False)
+    data = tmp_path / "data"
+    cases = [
+        (["--transcript-store", f"sqlite:{data}/t.sqlite3"], data / "agents.sqlite3"),
+        (["--transcript-store", f"file:{data}/tr"], data / "tr" / "agents.sqlite3"),
+    ]
+    for argv, expected in cases:
+        store = _run_main(monkeypatch, argv)["app"].state.agent_store
+        try:
+            assert isinstance(store, SqliteAgentStore)
+            assert store.path == expected
+        finally:
+            store.close()
+    # No data location: memory. An explicit choice always wins.
+    assert isinstance(_run_main(monkeypatch, [])["app"].state.agent_store, MemoryAgentStore)
+    explicit = _run_main(
+        monkeypatch,
+        ["--transcript-store", f"sqlite:{data}/t.sqlite3", "--agent-store", "memory"],
+    )["app"].state.agent_store
+    assert isinstance(explicit, MemoryAgentStore)
+
+
+def test_require_agent_auth_is_off_by_default_and_a_flag_or_variable_turns_it_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clean_agent_env(monkeypatch)
+    monkeypatch.delenv("ARENA_REQUIRE_AGENT_AUTH", raising=False)
+    assert _run_main(monkeypatch, [])["app"].state.require_agent_auth is False
+    assert (
+        _run_main(monkeypatch, ["--require-agent-auth"])["app"].state.require_agent_auth is True
+    )
+    for value, expected in (("1", True), ("true", True), ("0", False), ("", False)):
+        monkeypatch.setenv("ARENA_REQUIRE_AGENT_AUTH", value)
+        assert _run_main(monkeypatch, [])["app"].state.require_agent_auth is expected

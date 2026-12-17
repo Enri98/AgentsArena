@@ -123,21 +123,37 @@ def token_matches(token: str, expected_digest: bytes) -> bool:
     return hmac.compare_digest(digest_token(token), expected_digest)
 
 
-def validate_display_name(value: object) -> str:
-    """The trimmed display name, or ``ValueError``.
+#: Most combining marks in a row. Unbounded stacks ("Zalgo") overflow any
+#: layout that shows the name.
+MAX_COMBINING_RUN: int = 3
 
-    1-64 characters after trimming, with no control, format (zero-width, bidi
-    override), separator (other than a plain space), private-use or unassigned
-    characters.
+#: Fewest distinct characters in an admin token. A 32-character run of one
+#: character is not a secret.
+MIN_ADMIN_TOKEN_DISTINCT_CHARS: int = 8
+
+
+def validate_display_name(value: object) -> str:
+    """The display name, NFC-normalised and trimmed, or ``ValueError``.
+
+    1-64 characters after normalising and trimming, with no control, format
+    (zero-width, bidi override), separator (other than a plain space),
+    private-use or unassigned characters, and at most three combining marks in
+    a row. Normalising first means two spellings of one name are one name.
     """
 
     if not isinstance(value, str):
         raise ValueError("display_name must be a string.")
-    name = value.strip()
+    if len(value) > 4 * MAX_DISPLAY_NAME_CHARS:  # bound the normalisation work
+        raise ValueError(f"display_name must be 1 to {MAX_DISPLAY_NAME_CHARS} characters.")
+    name = unicodedata.normalize("NFC", value).strip()
     if not name or len(name) > MAX_DISPLAY_NAME_CHARS:
         raise ValueError(f"display_name must be 1 to {MAX_DISPLAY_NAME_CHARS} characters.")
+    run = 0
     for char in name:
         category = unicodedata.category(char)
         if category[0] == "C" or (category[0] == "Z" and char != " "):
             raise ValueError("display_name must not contain control or invisible characters.")
+        run = run + 1 if category[0] == "M" else 0
+        if run > MAX_COMBINING_RUN:
+            raise ValueError("display_name has too many combining marks in a row.")
     return name

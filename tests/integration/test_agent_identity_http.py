@@ -88,3 +88,32 @@ def test_matches_still_work_alongside_identity(open_server: RunningServer) -> No
         open_server.http_base_url, "POST", "/matches", body={"game_id": "tictactoe"}
     )
     assert status == 201 and body["lifecycle"] == "created"
+
+
+def test_the_failure_cap_holds_under_a_concurrent_burst() -> None:
+    """Checking the cap, awaiting, then recording let 11 of 40 through a cap of 10."""
+
+    import threading
+
+    limiter = RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=10)
+    with serve(create_app(rate_limiter=limiter)) as running:
+        base = running.http_base_url
+        _, agent, _ = _call(base, "POST", "/agents", body={"display_name": "burst"})
+        bad_key = agent["api_key"][:-1] + ("A" if agent["api_key"][-1] != "A" else "B")
+        statuses: list[int] = []
+        barrier = threading.Barrier(40)
+
+        def attempt() -> None:
+            barrier.wait()
+            status, _, _ = _call(
+                base, "POST", f"/agents/{agent['agent_id']}/rotate-key", token=bad_key
+            )
+            statuses.append(status)
+
+        threads = [threading.Thread(target=attempt) for _ in range(40)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert statuses.count(401) == 10
+    assert statuses.count(429) == 30

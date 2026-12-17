@@ -106,10 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--agent-store",
-        default=_env("ARENA_AGENT_STORE") or "memory",
+        default=_env("ARENA_AGENT_STORE"),
         help=(
-            "Where agent identities are kept: 'memory' (default; lost on restart) or "
-            "'sqlite:PATH'. Env: ARENA_AGENT_STORE."
+            "Where agent identities are kept: 'memory' (lost on restart) or 'sqlite:PATH'. "
+            "Default: agents.sqlite3 beside the durable transcript store when "
+            "--transcript-store is 'sqlite:PATH' or 'file:DIR', else memory. "
+            "Env: ARENA_AGENT_STORE."
         ),
     )
     parser.add_argument(
@@ -119,7 +121,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Most agents registered (default: 100000); at the cap POST /agents answers "
         "503. Env: ARENA_MAX_AGENTS.",
     )
+    parser.add_argument(
+        "--require-agent-auth",
+        action="store_true",
+        default=(_env("ARENA_REQUIRE_AGENT_AUTH") or "").lower() in ("1", "true", "yes", "on"),
+        help=(
+            "Every seat must authenticate with an agent API key; anonymous seats are "
+            "refused (4401 agent_auth_required). Default: anonymous play allowed. "
+            "POST /matches and spectating stay anonymous either way. "
+            "Env: ARENA_REQUIRE_AGENT_AUTH=1."
+        ),
+    )
     return parser
+
+
+def default_agent_store_spec(transcript_store: str) -> str:
+    """The agent store used when none is named: durable exactly when the server has a
+    data location (the transcript store's directory), because agents that vanish on
+    restart would silently invalidate every key."""
+
+    from pathlib import Path
+
+    kind, _, target = transcript_store.partition(":")
+    if kind == "sqlite" and target:
+        return f"sqlite:{Path(target).parent / 'agents.sqlite3'}"
+    if kind == "file" and target:
+        return f"sqlite:{Path(target) / 'agents.sqlite3'}"
+    return "memory"
 
 
 def build_agent_store(args: argparse.Namespace):
@@ -180,6 +208,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             from arena.server.app import check_public_url
 
             check_public_url(args.public_url)
+        if args.agent_store is None:
+            args.agent_store = default_agent_store_spec(args.transcript_store)
         if args.agent_registration not in ("open", "operator"):
             raise ValueError(
                 f"agent registration must be 'open' or 'operator', got {args.agent_registration!r}"
@@ -241,6 +271,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         agent_store=args.agent_store,
         max_agents=agent_store.max_agents,
         admin_token_configured=admin_token is not None,
+        require_agent_auth=args.require_agent_auth,
     )
 
     # The legacy websockets implementation corrupts its receive state when a
@@ -256,6 +287,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             agent_store=agent_store,
             agent_registration=args.agent_registration,
             admin_token=admin_token,
+            require_agent_auth=args.require_agent_auth,
         ),
         host=args.host,
         port=args.port,

@@ -69,6 +69,9 @@ class AgentStore(Protocol):
     def revoke(self, agent_id: str, now: float) -> AgentRecord | None:
         """Mark the agent revoked (idempotent; the first date stays). ``None`` if unknown."""
 
+    def purge_revoked(self) -> int:
+        """Delete every revoked agent, freeing its place; returns how many."""
+
     def count(self) -> int: ...
 
     def close(self) -> None: ...
@@ -114,6 +117,13 @@ class MemoryAgentStore:
                 self._agents[agent_id] = record
             return record
 
+    def purge_revoked(self) -> int:
+        with self._lock:
+            doomed = [a for a, r in self._agents.items() if r.revoked]
+            for agent_id in doomed:
+                del self._agents[agent_id]
+            return len(doomed)
+
     def count(self) -> int:
         with self._lock:
             return len(self._agents)
@@ -131,22 +141,37 @@ class SqliteAgentStore:
         if self.path.parent != Path("."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        # One connection serialised by the lock; the server calls in from worker
-        # threads, hence check_same_thread=False.
-        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS agents ("
-            " agent_id TEXT PRIMARY KEY,"
-            " display_name TEXT NOT NULL,"
-            " created_at REAL NOT NULL,"
-            " key_hash TEXT NOT NULL,"
-            " revoked_at REAL)"
-        )
-        # The file holds key digests: owner-only where the platform has modes.
-        # (The WAL and shared-memory files take the main file's mode.)
-        with contextlib.suppress(OSError):
-            os.chmod(self.path, 0o600)
+        # The file holds key digests: owner-only from the first byte. The main
+        # file is created 0600 before SQLite opens it (a chmod afterwards left a
+        # window), and a restrictive umask covers the WAL and shared-memory
+        # sidecars, which SQLite creates with its own default mode.
+        old_umask = os.umask(0o077)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.chmod(self.path, 0o600)  # an existing, looser file
+            # One connection serialised by the lock; the server calls in from
+            # worker threads, hence check_same_thread=False.
+            self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS agents ("
+                " agent_id TEXT PRIMARY KEY,"
+                " display_name TEXT NOT NULL,"
+                " created_at REAL NOT NULL,"
+                " key_hash TEXT NOT NULL,"
+                " revoked_at REAL)"
+            )
+            # Force the sidecars into existence while the umask is in force.
+            self._db.execute("SELECT COUNT(*) FROM agents").fetchone()
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute("COMMIT")
+            for suffix in ("-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    os.chmod(f"{self.path}{suffix}", 0o600)
+        finally:
+            os.umask(old_umask)
         self._closed = False
 
     def _check_open(self) -> None:
@@ -224,6 +249,12 @@ class SqliteAgentStore:
                 f"SELECT {self._COLUMNS} FROM agents WHERE agent_id = ?", (agent_id,)
             ).fetchone()
             return None if row is None else self._record(row)
+
+    def purge_revoked(self) -> int:
+        with self._lock:
+            self._check_open()
+            cursor = self._db.execute("DELETE FROM agents WHERE revoked_at IS NOT NULL")
+            return max(cursor.rowcount, 0)
 
     def count(self) -> int:
         with self._lock:

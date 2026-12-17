@@ -12,7 +12,6 @@ error, or put in a URL. Every authentication failure is the same ``401``.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from datetime import UTC, datetime
@@ -22,6 +21,7 @@ import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from arena.server.agent_access import store_call
 from arena.server.agent_keys import (
     is_valid_agent_id,
     new_credentials,
@@ -91,23 +91,13 @@ def _rate_limited(exc: RateLimitExceeded) -> JSONResponse:
     return _no_store(_error_response(429, "rate_limited", exc.message))
 
 
-def _check_auth_allowed(request: Request) -> JSONResponse | None:
-    limiter = _limiter(request)
-    if limiter is None:
-        return None
-    try:
-        limiter.check_agent_auth_allowed(ip=_client_ip(request))
-    except RateLimitExceeded as exc:
-        return _rate_limited(exc)
-    return None
+def _unauthorized(route: str, agent_id: str | None = None) -> JSONResponse:
+    """The one response to every authentication failure.
 
+    The attempt was already counted when it was reserved (see the rate limiter),
+    so this only logs and answers.
+    """
 
-def _unauthorized(request: Request, route: str, agent_id: str | None = None) -> JSONResponse:
-    """The one response to every authentication failure; counts against the caller's IP."""
-
-    limiter = _limiter(request)
-    if limiter is not None:
-        limiter.record_agent_auth_failure(ip=_client_ip(request))
     logger.warning(
         "agent_auth_failed",
         schema_version=1,
@@ -121,9 +111,35 @@ def _unauthorized(request: Request, route: str, agent_id: str | None = None) -> 
     return response
 
 
-def _is_admin(request: Request, token: str) -> bool:
+def _is_admin(request: Request, token: str | None) -> bool:
     digest: bytes | None = getattr(request.app.state, "admin_token_digest", None)
-    return digest is not None and token_matches(token, digest)
+    return token is not None and digest is not None and token_matches(token, digest)
+
+
+def _require_admin(request: Request, route: str) -> JSONResponse | None:
+    """``None`` when the request carries the admin token, else the refusal.
+
+    The token is compared first, with no failure cap in front of it: a valid
+    token always works, so junk sent from a shared address cannot lock the
+    operator out of an emergency revoke. A wrong one is counted against the
+    address's own admin-failure cap.
+    """
+
+    if _is_admin(request, _bearer(request)):
+        return None
+    limiter = _limiter(request)
+    if limiter is not None:
+        try:
+            limiter.reserve_agent_admin_failure(ip=_client_ip(request))
+        except RateLimitExceeded as exc:
+            return _rate_limited(exc)
+    return _unauthorized(route)
+
+
+async def agent_store_unavailable(_request: Request, _exc: Exception) -> JSONResponse:
+    return _no_store(
+        _error_response(503, "server_busy", "Agent storage is unavailable; retry later.")
+    )
 
 
 def _store(request: Request) -> AgentStore:
@@ -147,12 +163,9 @@ async def register_agent(request: Request) -> JSONResponse:
 
     # Both checks run before the body is read.
     if mode == "operator":
-        refused = _check_auth_allowed(request)
+        refused = _require_admin(request, "register")
         if refused is not None:
             return refused
-        token = _bearer(request)
-        if token is None or not _is_admin(request, token):
-            return _unauthorized(request, "register")
     elif limiter is not None:
         try:
             limiter.check_agent_registration(ip=_client_ip(request))
@@ -189,9 +202,16 @@ async def register_agent(request: Request) -> JSONResponse:
             credentials.agent_id, display_name, created_at, credentials.key_hash
         )
         try:
-            await asyncio.to_thread(store.add, record)
-        except AgentStoreFull as exc:
-            return _no_store(_error_response(503, "server_busy", str(exc)))
+            await store_call(store.add, record)
+        except AgentStoreFull:
+            return _no_store(
+                _error_response(
+                    503,
+                    "server_busy",
+                    "The agent registry is full (revoked agents count until the operator "
+                    "purges them).",
+                )
+            )
         except AgentExists:
             continue
         break
@@ -222,7 +242,7 @@ async def get_agent(agent_id: str, request: Request) -> JSONResponse:
             return _rate_limited(exc)
     if not is_valid_agent_id(agent_id):
         return _agent_not_found()
-    record = await asyncio.to_thread(_store(request).get, agent_id)
+    record = await store_call(_store(request).get, agent_id)
     if record is None:
         return _agent_not_found()
     return JSONResponse(status_code=200, content=profile(record))
@@ -236,28 +256,40 @@ async def get_agent(agent_id: str, request: Request) -> JSONResponse:
 async def _authenticate_key(
     request: Request, agent_id: str, route: str
 ) -> AgentRecord | JSONResponse:
-    """The agent whose current key the request presents, or a ``401``.
+    """The agent whose current key the request presents, or a ``429`` / ``401``.
 
-    The key names its agent; it must be the one in the path. An unknown agent is
-    compared against a dummy hash, so the failure looks the same either way.
+    The attempt is reserved against the (IP, agent) and per-IP caps before the
+    key is compared and refunded when it verifies, so the caps hold under
+    concurrency. The key names its agent; it must be the one in the path. An
+    unknown agent is compared against a dummy hash, so the failure looks the
+    same either way.
     """
 
+    limiter = _limiter(request)
+    ticket = None
+    if limiter is not None:
+        try:
+            ticket = limiter.reserve_agent_key_attempt(
+                ip=_client_ip(request),
+                agent_id=agent_id if is_valid_agent_id(agent_id) else "-",
+            )
+        except RateLimitExceeded as exc:
+            return _rate_limited(exc)
     token = _bearer(request)
     parsed = parse_api_key(token) if token is not None else None
     if parsed is None or parsed.agent_id != agent_id:
-        return _unauthorized(request, route, agent_id)
-    record = await asyncio.to_thread(_store(request).get, agent_id)
+        return _unauthorized(route, agent_id)
+    record = await store_call(_store(request).get, agent_id)
     if not verify_secret(parsed.secret, record.key_hash if record is not None else None):
-        return _unauthorized(request, route, agent_id)
+        return _unauthorized(route, agent_id)
     assert record is not None  # verify_secret fails for None
+    if limiter is not None and ticket is not None:
+        limiter.refund(ticket)
     return record
 
 
 @router.post("/agents/{agent_id}/rotate-key")
 async def rotate_agent_key(agent_id: str, request: Request) -> JSONResponse:
-    refused = _check_auth_allowed(request)
-    if refused is not None:
-        return refused
     authenticated = await _authenticate_key(request, agent_id, "rotate_key")
     if isinstance(authenticated, JSONResponse):
         return authenticated
@@ -266,13 +298,21 @@ async def rotate_agent_key(agent_id: str, request: Request) -> JSONResponse:
         return _no_store(_error_response(403, "agent_revoked", "This agent has been revoked."))
 
     new_key, new_hash = new_key_for(record.agent_id)
-    swapped = await asyncio.to_thread(
-        _store(request).replace_key, record.agent_id, record.key_hash, new_hash
-    )
+    store = _store(request)
+    swapped = await store_call(store.replace_key, record.agent_id, record.key_hash, new_hash)
     if not swapped:
-        # Another rotation or a revocation got there first: the key presented
-        # is no longer the current one.
-        return _unauthorized(request, "rotate_key", agent_id)
+        # Another rotation or a revocation got there first. The caller's key was
+        # valid when checked, so this is a conflict, not a failed credential.
+        current = await store_call(store.get, record.agent_id)
+        if current is not None and current.revoked:
+            return _no_store(
+                _error_response(403, "agent_revoked", "This agent has been revoked.")
+            )
+        return _no_store(
+            _error_response(
+                409, "conflict", "The key changed while this request ran; retry with the new key."
+            )
+        )
 
     logger.info("agent_key_rotated", schema_version=1, agent_id=record.agent_id)
     return _no_store(
@@ -282,24 +322,42 @@ async def rotate_agent_key(agent_id: str, request: Request) -> JSONResponse:
 
 @router.post("/agents/{agent_id}/revoke")
 async def revoke_agent(agent_id: str, request: Request) -> JSONResponse:
-    refused = _check_auth_allowed(request)
-    if refused is not None:
-        return refused
-
     token = _bearer(request)
     by = "self"
-    if token is not None and _is_admin(request, token):
+    if _is_admin(request, token):
         by = "operator"
         if not is_valid_agent_id(agent_id):
             return _agent_not_found()
-    else:
+    elif token is not None and parse_api_key(token) is not None:
         authenticated = await _authenticate_key(request, agent_id, "revoke")
         if isinstance(authenticated, JSONResponse):
             return authenticated
+    else:
+        # Not an admin token and not shaped like a key: a bad admin attempt.
+        refused = _require_admin(request, "revoke")
+        assert refused is not None
+        return refused
 
-    revoked = await asyncio.to_thread(_store(request).revoke, agent_id, time.time())
+    revoked = await store_call(_store(request).revoke, agent_id, time.time())
     if revoked is None:
         return _agent_not_found()  # reachable only by the operator
 
     logger.info("agent_revoked", schema_version=1, agent_id=agent_id, by=by)
     return _no_store(JSONResponse(status_code=200, content=profile(revoked)))
+
+
+@router.post("/agents/purge-revoked")
+async def purge_revoked_agents(request: Request) -> JSONResponse:
+    """Operator only: delete every revoked agent, freeing its place under the cap.
+
+    Revoked agents count toward ``max_agents`` until purged, so open registration
+    plus revocation could otherwise fill the registry for good. A purged agent's
+    id is then unknown (``404``).
+    """
+
+    refused = _require_admin(request, "purge_revoked")
+    if refused is not None:
+        return refused
+    purged = await store_call(_store(request).purge_revoked)
+    logger.info("agents_purged", schema_version=1, purged=purged)
+    return _no_store(JSONResponse(status_code=200, content={"purged": purged}))

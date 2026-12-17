@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import sys
 import threading
@@ -176,10 +177,75 @@ def test_sqlite_stores_no_plain_key_material(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
-def test_the_sqlite_file_is_owner_only(tmp_path: Path) -> None:
+@pytest.mark.parametrize("umask", [0o022, 0o000])
+def test_every_sqlite_file_is_owner_only(tmp_path: Path, umask: int) -> None:
+    old = os.umask(umask)
+    try:
+        path = tmp_path / "agents.sqlite3"
+        store = SqliteAgentStore(path)
+        for n in range(20):  # enough writes to exercise the WAL
+            store.add(_record("ag_" + f"{n:022d}"))
+        store.replace_key("ag_" + f"{0:022d}", H1, H2)
+        files = sorted(tmp_path.glob("agents.sqlite3*"))
+        names = {f.name for f in files}
+        assert "agents.sqlite3" in names and "agents.sqlite3-wal" in names
+        for file in files:
+            assert stat.S_IMODE(os.stat(file).st_mode) == 0o600, file.name
+        store.close()
+        # A reopen (which recreates the sidecars) is owner-only too.
+        again = SqliteAgentStore(path)
+        again.add(_record("ag_" + "Z" * 22))
+        for file in sorted(tmp_path.glob("agents.sqlite3*")):
+            assert stat.S_IMODE(os.stat(file).st_mode) == 0o600, file.name
+        again.close()
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_an_existing_world_readable_file_is_tightened(tmp_path: Path) -> None:
     path = tmp_path / "agents.sqlite3"
+    path.write_bytes(b"")
+    os.chmod(path, 0o644)
     SqliteAgentStore(path).close()
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_the_file_is_never_world_readable_even_at_creation(tmp_path: Path) -> None:
+    """Created 0600 before SQLite opens it, so there is no chmod window."""
+
+    seen: list[int] = []
+    real_connect = sqlite3.connect
+
+    def spying_connect(database, *args, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append(stat.S_IMODE(os.stat(database).st_mode))
+        return real_connect(database, *args, **kwargs)
+
+    old = os.umask(0o000)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sqlite3, "connect", spying_connect)
+            SqliteAgentStore(tmp_path / "agents.sqlite3").close()
+    finally:
+        os.umask(old)
+    assert seen == [0o600]
+
+
+def test_purge_revoked_frees_places_and_keeps_the_rest(make: Factory) -> None:
+    store = make(3)
+    ids = ["ag_" + c * 22 for c in "ABC"]
+    for agent_id in ids:
+        store.add(_record(agent_id))
+    store.revoke(ids[0], 1.0)
+    store.revoke(ids[1], 2.0)
+    with pytest.raises(AgentStoreFull):
+        store.add(_record("ag_" + "D" * 22))
+    assert store.purge_revoked() == 2
+    assert store.count() == 1 and store.get(ids[2]) is not None
+    assert store.get(ids[0]) is None
+    store.add(_record("ag_" + "D" * 22))
+    assert store.purge_revoked() == 0
 
 
 def test_a_closed_sqlite_store_refuses_writes(tmp_path: Path) -> None:

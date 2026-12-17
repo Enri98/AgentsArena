@@ -12,7 +12,8 @@ from collections.abc import AsyncIterator
 from fastapi import FastAPI
 
 from arena import __version__
-from arena.server.agent_keys import digest_token
+from arena.server.agent_access import AgentStoreUnavailable
+from arena.server.agent_keys import MIN_ADMIN_TOKEN_DISTINCT_CHARS, digest_token
 from arena.server.agent_store import AgentStore, MemoryAgentStore
 from arena.server.config import (
     HEARTBEAT_INTERVAL_MS,
@@ -21,6 +22,7 @@ from arena.server.config import (
 )
 from arena.server.rate_limits import RateLimiter
 from arena.server.registry import MatchRegistry
+from arena.server.routes_agents import agent_store_unavailable
 from arena.server.routes_agents import router as agents_router
 from arena.server.routes_http import MAX_CONCURRENT_TRANSCRIPT_READS
 from arena.server.routes_http import router as http_router
@@ -70,6 +72,12 @@ def check_admin_token(token: str) -> None:
 
     if len(token) < MIN_ADMIN_TOKEN_CHARS:
         raise ValueError(f"the admin token must be at least {MIN_ADMIN_TOKEN_CHARS} characters")
+    if len(set(token)) < MIN_ADMIN_TOKEN_DISTINCT_CHARS:
+        raise ValueError(
+            f"the admin token must have at least {MIN_ADMIN_TOKEN_DISTINCT_CHARS} different "
+            "characters (generate one with: python -c "
+            '"import secrets; print(secrets.token_urlsafe(32))")'
+        )
 
 
 def check_public_url(url: str) -> None:
@@ -98,6 +106,7 @@ def create_app(
     agent_store: AgentStore | None = None,
     agent_registration: str = "open",
     admin_token: str | None = None,
+    require_agent_auth: bool = False,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -141,6 +150,11 @@ def create_app(
         ``"operator"`` registration; when set, it can also revoke any agent. Only
         its digest is kept. The CLI reads it from ``ARENA_ADMIN_TOKEN``, never an
         argument.
+    require_agent_auth:
+        When true, every seat must authenticate with an agent key in its
+        ``hello`` (``4401 agent_auth_required`` otherwise). Off by default:
+        anonymous play is unchanged. ``POST /matches`` and spectating stay
+        anonymous either way.
     """
 
     if agent_registration not in AGENT_REGISTRATION_MODES:
@@ -183,6 +197,7 @@ def create_app(
     app.state.client_ip_header = client_ip_header or None
     app.state.agent_store = agents
     app.state.agent_registration = agent_registration
+    app.state.require_agent_auth = require_agent_auth
     app.state.admin_token_digest = digest_token(admin_token) if admin_token is not None else None
     app.state.public_url = public_url.rstrip("/") if public_url else None
 
@@ -226,6 +241,7 @@ def create_app(
 
     app.include_router(http_router)
     app.include_router(agents_router)
+    app.add_exception_handler(AgentStoreUnavailable, agent_store_unavailable)
     app.include_router(ws_router)
 
     return app

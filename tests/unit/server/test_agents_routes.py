@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from arena.server.agent_store import MemoryAgentStore, SqliteAgentStore
 from arena.server.app import create_app
 from arena.server.rate_limits import RateLimiter
 
-ADMIN = "operator-secret-" + "x" * 32  # 48 characters
+ADMIN = "operator-secret-kQ3vXw9Lr2Zt8NbYh5Pd7UcAe1GjSm4F"  # a test value
 KEY_SHAPE = re.compile(r"aa_[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}")
 
 
@@ -311,11 +312,11 @@ def test_profile_reads_are_limited_per_ip() -> None:
         assert client.get(url).status_code == 429
 
 
-def test_failed_credentials_lock_an_ip_out_until_the_window_clears() -> None:
+def test_failed_keys_lock_one_agent_for_one_ip_until_the_window_clears() -> None:
     clock = _Clock()
-    limiter = RateLimiter(max_agent_auth_failures_per_ip_per_min=3, time_fn=clock)
+    limiter = RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=3, time_fn=clock)
     with TestClient(_app(rate_limiter=limiter)) as client:
-        agent = _register(client)
+        agent, other = _register(client), _register(client, "other")
         rotate = f"/agents/{agent['agent_id']}/rotate-key"
         for _ in range(3):
             assert client.post(rotate, headers=_bearer("nope")).status_code == 401
@@ -323,14 +324,38 @@ def test_failed_credentials_lock_an_ip_out_until_the_window_clears() -> None:
         resp = client.post(rotate, headers=_bearer(agent["api_key"]))
         assert resp.status_code == 429
         assert resp.json()["error"]["code"] == "rate_limited"
-        revoke = client.post(f"/agents/{agent['agent_id']}/revoke", headers=_bearer("x"))
-        assert revoke.status_code == 429
+        key_revoke = client.post(
+            f"/agents/{agent['agent_id']}/revoke", headers=_bearer(agent["api_key"])
+        )
+        assert key_revoke.status_code == 429
+        # The same address can still use every other agent.
+        other_rotate = client.post(
+            f"/agents/{other['agent_id']}/rotate-key", headers=_bearer(other["api_key"])
+        )
+        assert other_rotate.status_code == 200
         clock.advance(61)
         assert client.post(rotate, headers=_bearer(agent["api_key"])).status_code == 200
 
 
+def test_failures_against_many_agents_hit_the_per_ip_cap() -> None:
+    limiter = RateLimiter(
+        max_agent_key_failures_per_agent_per_ip_per_min=100,
+        max_agent_key_failures_per_ip_per_min=4,
+    )
+    with TestClient(_app(rate_limiter=limiter)) as client:
+        good = _register(client)
+        ghost = "aa_" + "B" * 22 + "." + "A" * 43
+        for n in range(4):
+            url = f"/agents/ag_{'B' * 21}{n}/rotate-key"
+            assert client.post(url, headers=_bearer(ghost)).status_code == 401
+        resp = client.post(
+            f"/agents/{good['agent_id']}/rotate-key", headers=_bearer(good["api_key"])
+        )
+        assert resp.status_code == 429
+
+
 def test_successful_credentials_do_not_count_as_failures() -> None:
-    limiter = RateLimiter(max_agent_auth_failures_per_ip_per_min=1)
+    limiter = RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=1)
     with TestClient(_app(rate_limiter=limiter)) as client:
         agent = _register(client)
         key = agent["api_key"]
@@ -340,14 +365,34 @@ def test_successful_credentials_do_not_count_as_failures() -> None:
             key = resp.json()["api_key"]
 
 
-def test_operator_guessing_is_bounded() -> None:
-    limiter = RateLimiter(max_agent_auth_failures_per_ip_per_min=2)
+def test_wrong_admin_tokens_are_capped_but_the_right_one_always_works() -> None:
+    limiter = RateLimiter(max_agent_admin_failures_per_ip_per_min=2)
     app = _app(agent_registration="operator", admin_token=ADMIN, rate_limiter=limiter)
     with TestClient(app) as client:
         for _ in range(2):
             assert client.post("/agents", json={"display_name": "a"}).status_code == 401
+        assert client.post("/agents", json={"display_name": "a"}).status_code == 429
         resp = client.post("/agents", json={"display_name": "a"}, headers=_bearer(ADMIN))
-        assert resp.status_code == 429
+        assert resp.status_code == 201
+
+
+def test_junk_from_an_address_cannot_block_the_operators_emergency_revoke() -> None:
+    limiter = RateLimiter(
+        max_agent_key_failures_per_agent_per_ip_per_min=2,
+        max_agent_key_failures_per_ip_per_min=2,
+        max_agent_admin_failures_per_ip_per_min=2,
+    )
+    with TestClient(_app(admin_token=ADMIN, rate_limiter=limiter)) as client:
+        agent = _register(client)
+        url = f"/agents/{agent['agent_id']}/revoke"
+        junk = [_bearer("junk"), _bearer(agent["api_key"][:-1] + "A"), _bearer("x" * 50)]
+        for _ in range(4):
+            for headers in junk:
+                assert client.post(url, headers=headers).status_code in (401, 429)
+        assert client.post(url, headers=junk[0]).status_code == 429
+        # The operator, from the same address, still gets through.
+        resp = client.post(url, headers=_bearer(ADMIN))
+        assert resp.status_code == 200 and resp.json()["revoked"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -452,11 +497,12 @@ def test_a_revoked_agent_cannot_rotate() -> None:
         assert client.post(f"{url}/rotate-key", headers=_bearer(wrong)).status_code == 401
 
 
-def test_a_rotation_that_loses_a_race_is_401() -> None:
+def test_a_rotation_that_loses_a_race_is_409_and_is_not_a_failure() -> None:
     """A concurrent rotation changed the hash between the check and the swap."""
 
     store = MemoryAgentStore()
-    with TestClient(_app(agent_store=store)) as client:
+    limiter = RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=1)
+    with TestClient(_app(agent_store=store, rate_limiter=limiter)) as client:
         agent = _register(client)
         real = store.replace_key
 
@@ -465,11 +511,31 @@ def test_a_rotation_that_loses_a_race_is_401() -> None:
             return real(agent_id, expected, new)
 
         store.replace_key = racing  # type: ignore[method-assign]
+        url = f"/agents/{agent['agent_id']}/rotate-key"
+        resp = client.post(url, headers=_bearer(agent["api_key"]))
+        assert resp.status_code == 409
+        assert resp.json()["error"]["code"] == "conflict"
+        assert "api_key" not in resp.json()
+        # Not counted against the failure cap (which is 1): a bad key still gets a 401 next.
+        assert client.post(url, headers=_bearer("junk")).status_code == 401
+
+
+def test_a_rotation_that_loses_to_a_revocation_is_403() -> None:
+    store = MemoryAgentStore()
+    with TestClient(_app(agent_store=store)) as client:
+        agent = _register(client)
+        real = store.replace_key
+
+        def revoked_meanwhile(agent_id: str, expected: str, new: str) -> bool:
+            store.revoke(agent_id, 1.0)
+            return real(agent_id, expected, new)
+
+        store.replace_key = revoked_meanwhile  # type: ignore[method-assign]
         resp = client.post(
             f"/agents/{agent['agent_id']}/rotate-key", headers=_bearer(agent["api_key"])
         )
-        assert resp.status_code == 401
-        assert "api_key" not in resp.json()
+        assert resp.status_code == 403
+        assert resp.json()["error"]["code"] == "agent_revoked"
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +627,7 @@ def test_no_key_or_token_ever_reaches_a_log_line() -> None:
     app = _app(
         agent_registration="operator",
         admin_token=ADMIN,
-        rate_limiter=RateLimiter(max_agent_auth_failures_per_ip_per_min=3),
+        rate_limiter=RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=3),
     )
     secrets_seen: set[str] = {ADMIN}
     with capture_logs() as logs, TestClient(app) as client:
@@ -654,3 +720,135 @@ def test_the_match_endpoints_are_unaffected() -> None:
         assert resp.status_code == 201
         assert "agent" not in json.dumps(resp.json())
         assert client.get("/games").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Display names: normalisation
+# ---------------------------------------------------------------------------
+
+
+def test_display_names_are_stored_nfc_normalised() -> None:
+    decomposed = "Cafe\u0301-bot"  # e + combining acute
+    with TestClient(_app()) as client:
+        agent = _register(client, decomposed)
+        assert agent["display_name"] == "Caf\u00e9-bot"
+        assert len(agent["display_name"]) == 8
+        assert client.get(f"/agents/{agent['agent_id']}").json()["display_name"] == "Caf\u00e9-bot"
+
+
+def test_stacked_combining_marks_are_refused() -> None:
+    with TestClient(_app()) as client:
+        # NFC folds the first acute into the "a", so n marks leave n - 1.
+        assert client.post("/agents", json={"display_name": "a" + "\u0301" * 5}).status_code == 400
+        assert client.post("/agents", json={"display_name": "a" + "\u0301" * 4}).status_code == 201
+
+
+def test_an_interior_no_break_space_is_refused() -> None:
+    with TestClient(_app()) as client:
+        resp = client.post("/agents", json={"display_name": "al\u00a0ice"})
+        assert resp.status_code == 400
+        assert client.post("/agents", json={"display_name": "al ice"}).status_code == 201
+
+
+# ---------------------------------------------------------------------------
+# Revoked agents and the cap; the purge endpoint
+# ---------------------------------------------------------------------------
+
+
+def test_revoked_agents_count_toward_the_cap_until_the_operator_purges_them() -> None:
+    with TestClient(_app(agent_store=MemoryAgentStore(max_agents=2), admin_token=ADMIN)) as client:
+        a, b = _register(client, "a"), _register(client, "b")
+        client.post(f"/agents/{a['agent_id']}/revoke", headers=_bearer(a["api_key"]))
+        resp = client.post("/agents", json={"display_name": "c"})
+        assert resp.status_code == 503
+        assert "purge" in resp.json()["error"]["message"]
+
+        purged = client.post("/agents/purge-revoked", headers=_bearer(ADMIN))
+        assert purged.status_code == 200 and purged.json() == {"purged": 1}
+        assert purged.headers["cache-control"] == "private, no-store"
+        assert client.get(f"/agents/{a['agent_id']}").status_code == 404
+        assert client.get(f"/agents/{b['agent_id']}").json()["revoked"] is False
+        assert client.post("/agents", json={"display_name": "c"}).status_code == 201
+        # Nothing left to purge.
+        assert client.post("/agents/purge-revoked", headers=_bearer(ADMIN)).json() == {"purged": 0}
+
+
+def test_purging_needs_the_admin_token() -> None:
+    with TestClient(_app(admin_token=ADMIN)) as client:
+        agent = _register(client)
+        client.post(f"/agents/{agent['agent_id']}/revoke", headers=_bearer(agent["api_key"]))
+        for headers in ({}, _bearer("junk"), _bearer(agent["api_key"])):
+            assert client.post("/agents/purge-revoked", headers=headers).status_code == 401
+        assert client.get(f"/agents/{agent['agent_id']}").status_code == 200
+    # No admin token configured: nobody can purge.
+    with TestClient(_app()) as client:
+        assert client.post("/agents/purge-revoked", headers=_bearer(ADMIN)).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Storage failures
+# ---------------------------------------------------------------------------
+
+
+class _BrokenStore(MemoryAgentStore):
+    """A store whose database fails at runtime, with a message that must not leak."""
+
+    def _boom(self, *_a: object) -> None:
+        raise sqlite3.OperationalError("database is locked: INSERT secret-statement-text")
+
+    add = get = replace_key = revoke = purge_revoked = _boom  # type: ignore[assignment]
+
+
+def test_a_storage_failure_is_a_503_without_detail() -> None:
+    app = _app(agent_store=_BrokenStore(), admin_token=ADMIN)
+    agent_id = "ag_" + "A" * 22
+    key = "aa_" + "A" * 22 + "." + "B" * 43
+    with capture_logs() as logs, TestClient(app, raise_server_exceptions=False) as client:
+        responses = [
+            client.post("/agents", json={"display_name": "a"}),
+            client.get(f"/agents/{agent_id}"),
+            client.post(f"/agents/{agent_id}/rotate-key", headers=_bearer(key)),
+            client.post(f"/agents/{agent_id}/revoke", headers=_bearer(key)),
+            client.post(f"/agents/{agent_id}/revoke", headers=_bearer(ADMIN)),
+            client.post("/agents/purge-revoked", headers=_bearer(ADMIN)),
+        ]
+    for resp in responses:
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["code"] == "server_busy"
+        assert "secret-statement" not in resp.text and "locked" not in resp.text
+    failed = [e for e in logs if e["event"] == "agent_store_failed"]
+    assert len(failed) == len(responses)
+    assert "secret-statement" not in json.dumps(logs, default=str)
+
+
+# ---------------------------------------------------------------------------
+# Seat reservation at match creation (Phase 43 Slice 2)
+# ---------------------------------------------------------------------------
+
+
+def test_creating_a_match_validates_reserved_agents_and_hides_the_reservation() -> None:
+    with TestClient(_app()) as client:
+        agent = _register(client)
+        revoked = _register(client, "gone")
+        client.post(f"/agents/{revoked['agent_id']}/revoke", headers=_bearer(revoked["api_key"]))
+        body = {"game_id": "tictactoe", "players": [{"agent_id": agent["agent_id"]}]}
+        created = client.post("/matches", json=body)
+        assert created.status_code == 201
+        status = client.get(f"/matches/{created.json()['match_id']}").json()
+        assert agent["agent_id"] not in json.dumps(status)  # reserved, not yet taken
+        assert status["players"][0]["agent"] is None
+        for bad in (revoked["agent_id"], "ag_" + "Z" * 22, "junk", 7, ""):
+            resp = client.post(
+                "/matches", json={"game_id": "tictactoe", "players": [{"agent_id": bad}]}
+            )
+            assert resp.status_code == 400, bad
+
+
+def test_creating_a_match_with_a_broken_agent_store_is_503() -> None:
+    app = _app(agent_store=_BrokenStore())
+    with TestClient(app, raise_server_exceptions=False) as client:
+        resp = client.post(
+            "/matches",
+            json={"game_id": "tictactoe", "players": [{"agent_id": "ag_" + "A" * 22}]},
+        )
+    assert resp.status_code == 503 and resp.json()["error"]["code"] == "server_busy"
