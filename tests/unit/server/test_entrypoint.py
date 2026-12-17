@@ -157,3 +157,117 @@ def test_an_unopenable_store_is_a_usage_error(monkeypatch: pytest.MonkeyPatch, t
     with pytest.raises(SystemExit) as info:
         _run_main(monkeypatch, ["--transcript-store", f"sqlite:{blocker / 'db.sqlite3'}"])
     assert info.value.code == 2
+
+
+# ── Phase 43 Slice 1: agent identity configuration ─────────────────────────
+
+_AGENT_ENV = (
+    "ARENA_AGENT_REGISTRATION",
+    "ARENA_AGENT_STORE",
+    "ARENA_MAX_AGENTS",
+    "ARENA_ADMIN_TOKEN",
+)
+
+
+def _clean_agent_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _AGENT_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_agent_defaults_are_open_registration_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from arena.server.agent_store import DEFAULT_MAX_AGENTS, MemoryAgentStore
+
+    _clean_agent_env(monkeypatch)
+    app = _run_main(monkeypatch, [])["app"]
+    assert app.state.agent_registration == "open"
+    assert app.state.admin_token_digest is None
+    assert isinstance(app.state.agent_store, MemoryAgentStore)
+    assert app.state.agent_store.max_agents == DEFAULT_MAX_AGENTS
+
+
+def test_flags_and_environment_configure_agents(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from arena.server.agent_store import SqliteAgentStore
+
+    _clean_agent_env(monkeypatch)
+    token = "t" * 40
+    monkeypatch.setenv("ARENA_ADMIN_TOKEN", token)
+    monkeypatch.setenv("ARENA_MAX_AGENTS", "7")
+    path = tmp_path / "agents.sqlite3"
+    app = _run_main(
+        monkeypatch,
+        ["--agent-registration", "operator", "--agent-store", f"sqlite:{path}"],
+    )["app"]
+    store = app.state.agent_store
+    try:
+        assert app.state.agent_registration == "operator"
+        assert isinstance(store, SqliteAgentStore) and store.max_agents == 7
+        assert app.state.admin_token_digest is not None
+    finally:
+        store.close()
+
+
+def test_registration_mode_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clean_agent_env(monkeypatch)
+    monkeypatch.setenv("ARENA_AGENT_REGISTRATION", "operator")
+    monkeypatch.setenv("ARENA_ADMIN_TOKEN", "t" * 40)
+    assert _run_main(monkeypatch, [])["app"].state.agent_registration == "operator"
+
+
+def test_there_is_no_flag_for_the_admin_token() -> None:
+    from arena.server.__main__ import build_parser
+
+    options = {opt for action in build_parser()._actions for opt in action.option_strings}
+    assert not {o for o in options if "token" in o and "transcript" not in o}
+    assert not {o for o in options if "admin" in o or "secret" in o or "key" in o}
+
+
+@pytest.mark.parametrize(
+    ("argv", "env"),
+    [
+        (["--agent-registration", "operator"], {}),  # no token
+        (["--agent-registration", "operator"], {"ARENA_ADMIN_TOKEN": "short"}),
+        ([], {"ARENA_ADMIN_TOKEN": "short"}),  # even when registration is open
+        ([], {"ARENA_AGENT_REGISTRATION": "closed"}),
+        (["--agent-registration", "closed"], {}),
+        (["--agent-store", "postgres:x"], {}),
+        (["--max-agents", "0"], {}),
+        ([], {"ARENA_MAX_AGENTS": "many"}),
+    ],
+)
+def test_bad_agent_settings_exit_with_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    env: dict,
+) -> None:
+    _clean_agent_env(monkeypatch)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(SystemExit) as info:
+        _run_main(monkeypatch, argv)
+    assert info.value.code == 2
+    # The token's value never reaches the error output.
+    assert env.get("ARENA_ADMIN_TOKEN", "\0") not in capsys.readouterr().err
+
+
+def test_the_admin_token_is_not_logged_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    import structlog
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        def info(self, event: str, **fields) -> None:  # type: ignore[no-untyped-def]
+            self.calls.append((event, fields))
+
+    recorder = _Recorder()
+    monkeypatch.setattr(structlog, "get_logger", lambda *a, **k: recorder)
+    _clean_agent_env(monkeypatch)
+    token = "secret-operator-token-" + "z" * 24
+    monkeypatch.setenv("ARENA_ADMIN_TOKEN", token)
+    _run_main(monkeypatch, [])
+    config = [fields for event, fields in recorder.calls if event == "server_config"]
+    assert len(config) == 1
+    assert config[0]["admin_token_configured"] is True
+    assert config[0]["agent_registration"] == "open"
+    assert token not in str(recorder.calls)

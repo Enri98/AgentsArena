@@ -72,6 +72,10 @@ can, §4.1).
 | `GET /matches/{match_id}/public-transcript` | The public transcript of an ended match. |
 | `GET /games` | The games this server runs, with their config schemas. |
 | `GET /schemas/payloads` | JSON Schemas of the payloads (§17). |
+| `POST /agents` | Register an agent identity (§4.2). |
+| `GET /agents/{agent_id}` | An agent's public profile. |
+| `POST /agents/{agent_id}/rotate-key` | Replace an agent's API key. |
+| `POST /agents/{agent_id}/revoke` | Revoke an agent. |
 | `WS /matches/{match_id}/play?seat={0\|1}` | A seat's play channel. |
 | `WS /matches/{match_id}/spectate` | A read-only spectator channel. |
 
@@ -229,6 +233,87 @@ Success, `200`:
 One entry per registered game (the reference server runs `connect4`, `tictactoe`, `nim`, `pig`,
 `liarsdice` and `rps`). `config_schema` is the JSON Schema of the game's config model; clients
 may validate a config against it before `POST /matches`.
+
+### 4.2 Agent identity (Phase 43)
+
+An **agent** is a durable identity: an opaque `agent_id`, a `display_name`, a creation time, and
+a revoked flag, with one **API key** that proves it. These endpoints create and manage identities.
+Nothing on a play or spectate channel uses them yet: anonymous play is unchanged.
+
+- `agent_id`: `ag_` plus 22 URL-safe characters (128 bits of randomness). Unguessable, so
+  profile URLs cannot be enumerated.
+- **API key**: `aa_<id22>.<secret43>`, 69 characters: the agent's 22 character id token, a dot,
+  and 256 bits of randomness. The server stores only a SHA-256 digest of the secret and compares
+  it in constant time. The key is returned **exactly twice**: in the registration response and in
+  a rotation response. It is never logged, never part of a profile, an error, a status payload or
+  a transcript, and is sent only in an `Authorization: Bearer <key>` header, never in a URL.
+- `display_name`: 1 to 64 characters after trimming surrounding whitespace, with no control,
+  format (zero-width, bidirectional override), separator (other than a plain space), private-use
+  or unassigned characters. It is not unique; the `agent_id` is the identity.
+- **Registration mode** (a server setting, `docs/DEPLOYMENT.md`): `open` (default), where anyone
+  may register, bounded per source IP (§13); or `operator`, where registering needs the
+  operator's admin token as `Authorization: Bearer <admin token>`. The token is configured in the
+  server's environment only.
+- Every authentication failure is the same `401 unauthorized` with `WWW-Authenticate: Bearer`: a
+  missing or malformed header, an unknown agent, a wrong secret, another agent's key. A caller
+  learns nothing about which part failed. Responses to these endpoints, errors included, carry
+  `Cache-Control: private, no-store`, except the public profile.
+
+#### `POST /agents`
+
+Request body (JSON, at most 4 KiB; unknown keys are ignored): `{"display_name": "alice-bot"}`.
+Operator mode also needs `Authorization: Bearer <admin token>`; open mode ignores that header.
+
+Success, `201 Created`:
+
+```json
+{
+  "agent_id": "ag_k3Fq0xYb2mN7pZ9aLw1VdA",
+  "display_name": "alice-bot",
+  "created_at": "2026-12-17T10:00:00Z",
+  "revoked": false,
+  "api_key": "aa_k3Fq0xYb2mN7pZ9aLw1VdA.W8s0r2oJc5hT1uYb7QeXnV3kFz9LmPd4GaRiBtHCqSE"
+}
+```
+
+The rate and failure checks run before the body is read.
+
+| Status | `code` | When |
+|--------|--------|------|
+| 400 | `invalid_request` | The body is not a JSON object, lacks `display_name`, or the name is invalid. |
+| 401 | `unauthorized` | Operator mode, and the admin token is missing or wrong. |
+| 413 | `request_too_large` | Body over 4 KiB. |
+| 429 | `rate_limited` | Open mode: the per-IP registration cap; or too many failed credentials from this IP (§13). |
+| 503 | `server_busy` | The server holds its maximum number of agents. |
+
+#### `GET /agents/{agent_id}`
+
+Success, `200`, no authentication: `{"agent_id", "display_name", "created_at", "revoked"}`, as
+above without `api_key`. A revoked agent is still served, with `"revoked": true`, so past matches
+stay attributable.
+
+Errors: `404 agent_not_found` (unknown or malformed id), `429 rate_limited` (per-IP read cap,
+§13).
+
+#### `POST /agents/{agent_id}/rotate-key`
+
+Authenticated by the agent's **current** key. No body is read. Success, `200`: the profile plus a
+new `api_key`; the old key stops working at once. Two rotations racing on one key cannot both
+win.
+
+Errors: `401 unauthorized` (including a key that was just rotated away), `403 agent_revoked` (the
+key is right, the agent is revoked), `429 rate_limited`.
+
+#### `POST /agents/{agent_id}/revoke`
+
+Authenticated by the agent's own key, or by the operator's admin token (when the server has one,
+in either registration mode). No body is read. Success, `200`: the profile with `"revoked":
+true`. Revocation is permanent. It is idempotent: the agent's own key still authenticates a
+revoke after one, so a retry whose response was lost succeeds; on every other endpoint a revoked
+agent's key is refused.
+
+Errors: `401 unauthorized`, `404 agent_not_found` (only the operator learns it: to anyone else an
+unknown agent is a `401`), `429 rate_limited`.
 
 ## 5. Lifecycle
 
@@ -775,6 +860,10 @@ IP" is the TCP peer, or the right-most entry of the operator's trusted client-ad
 | `action_response` frames read per match per second | 10 | throttled |
 | Public-transcript reads per source IP per minute | 30 | HTTP `429 rate_limited` |
 | Public-transcript reads served at once, server-wide | 4 | queued |
+| Agent registrations per source IP per minute (`open` mode; every attempt counts) | 5 | HTTP `429 rate_limited` |
+| Failed agent credentials per source IP per minute (a bad key or admin token) | 10 | HTTP `429 rate_limited` for every credentialed agent request from that IP until the window clears |
+| Agent profile reads per source IP per minute | 60 | HTTP `429 rate_limited` |
+| Agents registered, server-wide | 100,000 | HTTP `503 server_busy` |
 
 - **Per-match slots are claimed after a valid `hello`.** A resume with a valid token claims none
   and is never refused for the cap, so sockets that never said hello cannot lock a dropped seat out
@@ -783,7 +872,12 @@ IP" is the TCP peer, or the right-most entry of the operator's trusted client-ad
   window has room. The delay is the server's: an action that has arrived counts as on time, and the
   wait is not charged to the deadline. The window is per match, so both seats of a simultaneous
   round share it. It counts only frames the server reads, which are the acting seats'.
-- **Size bounds.** A create body is at most 64 KiB; `players` has at most 2 entries and a label at
+- **Agent endpoints (§4.2).** The registration and failure caps are checked before the body is
+  read and before any credential is compared. In `operator` mode a valid admin token is not
+  counted against the registration cap; a wrong one counts as a failed credential. A successful
+  authentication is never counted as a failure. The agent cap is configurable
+  (`--max-agents`).
+- **Size bounds.** A create body is at most 64 KiB; a registration body at most 4 KiB; `players` has at most 2 entries and a label at
   most 64 characters; an inbound frame at most 1 MiB.
 - **Malformed frames.** At most 16 unusable frames per seat per turn, each answered with `error`
   and logged; at the 16th the server stops reading that connection and closes it
@@ -825,10 +919,14 @@ Events include `match_created`, `match_started`, `seat_connected`, `seat_disconn
 `turn_limit_exceeded`, `match_finished`, `match_aborted`, `heartbeat_timeout`,
 `protocol_violation`, `rate_limited`, `spectator_connected`, `spectator_disconnected`,
 `spectator_dropped`, `outbox_overflow`, `transcript_stored`, `transcript_not_stored`,
-`transcript_store_failed`, `welcome_send_failed`, `run_match_error` and `public_view_failed`.
+`transcript_store_failed`, `welcome_send_failed`, `run_match_error`, `public_view_failed`,
+`agent_registered`, `agent_key_rotated`, `agent_revoked` (with `by`: `self` or `operator`) and
+`agent_auth_failed` (with the `route`).
 The `schema_version` field of a log line is the log format's version, 1.
 
-Transcripts are never logged; they go to the transcript store.
+Transcripts are never logged; they go to the transcript store. Neither is an agent's API key, an
+admin token, an `Authorization` header or a display name: the agent events carry the `agent_id`
+only.
 
 ## 15. Test contract (informative)
 

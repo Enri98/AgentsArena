@@ -12,6 +12,8 @@ from collections.abc import AsyncIterator
 from fastapi import FastAPI
 
 from arena import __version__
+from arena.server.agent_keys import digest_token
+from arena.server.agent_store import AgentStore, MemoryAgentStore
 from arena.server.config import (
     HEARTBEAT_INTERVAL_MS,
     HEARTBEAT_MAX_MISSES,
@@ -19,6 +21,7 @@ from arena.server.config import (
 )
 from arena.server.rate_limits import RateLimiter
 from arena.server.registry import MatchRegistry
+from arena.server.routes_agents import router as agents_router
 from arena.server.routes_http import MAX_CONCURRENT_TRANSCRIPT_READS
 from arena.server.routes_http import router as http_router
 from arena.server.routes_ws import router as ws_router
@@ -56,6 +59,19 @@ async def _close_quietly(ws: object, code: int, reason: str) -> None:
         pass
 
 
+#: How ``POST /agents`` is gated (Phase 43).
+AGENT_REGISTRATION_MODES: tuple[str, ...] = ("open", "operator")
+#: Shortest admin token accepted. It guards every agent; a guessable one is no guard.
+MIN_ADMIN_TOKEN_CHARS: int = 32
+
+
+def check_admin_token(token: str) -> None:
+    """Raise ``ValueError`` unless ``token`` is long enough. Never echoes it."""
+
+    if len(token) < MIN_ADMIN_TOKEN_CHARS:
+        raise ValueError(f"the admin token must be at least {MIN_ADMIN_TOKEN_CHARS} characters")
+
+
 def check_public_url(url: str) -> None:
     """Raise ``ValueError`` unless ``url`` is an http(s) URL with a host and no
     query or fragment (seat URLs are built by appending a path to it)."""
@@ -79,6 +95,9 @@ def create_app(
     transcript_store: TranscriptStore | None = None,
     client_ip_header: str | None = None,
     public_url: str | None = None,
+    agent_store: AgentStore | None = None,
+    agent_registration: str = "open",
+    admin_token: str | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -110,7 +129,29 @@ def create_app(
         Without it they follow the request (``Host`` header, and ``wss://`` when
         the request came over https), which is wrong behind a TLS-terminating
         proxy that forwards plain http.
+    agent_store:
+        Where agent identities and key digests are kept (Phase 43). Defaults to
+        an in-memory store, lost on restart; ``python -m arena.server`` can pass
+        a SQLite store. The app closes it on shutdown.
+    agent_registration:
+        ``"open"`` (default): anyone may ``POST /agents``, rate limited per IP.
+        ``"operator"``: registering needs ``admin_token`` as a bearer token.
+    admin_token:
+        The operator's secret (at least 32 characters). Required for
+        ``"operator"`` registration; when set, it can also revoke any agent. Only
+        its digest is kept. The CLI reads it from ``ARENA_ADMIN_TOKEN``, never an
+        argument.
     """
+
+    if agent_registration not in AGENT_REGISTRATION_MODES:
+        raise ValueError(
+            f"agent_registration must be one of {AGENT_REGISTRATION_MODES}, "
+            f"got {agent_registration!r}"
+        )
+    if admin_token is not None:
+        check_admin_token(admin_token)
+    if agent_registration == "operator" and admin_token is None:
+        raise ValueError("operator registration needs an admin token")
 
     if public_url is not None:
         check_public_url(public_url)
@@ -124,6 +165,8 @@ def create_app(
         transcript_store if transcript_store is not None else MemoryTranscriptStore()
     )
 
+    agents: AgentStore = agent_store if agent_store is not None else MemoryAgentStore()
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Created here, on the serving loop: a semaphore reused across event
@@ -133,10 +176,14 @@ def create_app(
             yield
         finally:
             store.close()
+            agents.close()
 
     app = FastAPI(title="AgentsArena", version=__version__, lifespan=lifespan)
     app.state.transcript_store = store
     app.state.client_ip_header = client_ip_header or None
+    app.state.agent_store = agents
+    app.state.agent_registration = agent_registration
+    app.state.admin_token_digest = digest_token(admin_token) if admin_token is not None else None
     app.state.public_url = public_url.rstrip("/") if public_url else None
 
     limiter = rate_limiter if rate_limiter is not None else RateLimiter()
@@ -178,6 +225,7 @@ def create_app(
     )
 
     app.include_router(http_router)
+    app.include_router(agents_router)
     app.include_router(ws_router)
 
     return app

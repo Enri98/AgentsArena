@@ -4488,7 +4488,7 @@ Review findings, all fixed:
 
 ### Phase 43 - Agent identity — 🚧 IN PROGRESS (2026-12-17)
 
-Status: **in progress.** Slice 1 is being built; slices 2 and 3 follow an adversarial review.
+Status: **in progress.** Slice 1 is complete; an adversarial review comes before slices 2 and 3.
 
 Objective:
 - give an agent a durable, verifiable identity, so a later phase can attach ratings and a
@@ -4555,7 +4555,7 @@ Owner decisions (Enri, 2026-12-17):
   force; a slow KDF would only add latency to every seat's `hello`. A leaked database does not
   yield usable keys.
 - **Shown exactly once**, in the `201` of registration and the `200` of a rotation, with
-  `Cache-Control: no-store`. There is no recovery: a lost key means registering again (the
+  `Cache-Control: private, no-store` (as the public transcript has). There is no recovery: a lost key means registering again (the
   operator can revoke the old agent).
 - **Carried only in the `Authorization: Bearer` header** over HTTP, and in `hello.auth` over
   the wire; never in a URL, where proxies and access logs keep it.
@@ -4605,7 +4605,7 @@ characters is a startup error that never prints the value. The app keeps only
 - Every authentication failure (missing header, wrong scheme, malformed key, unknown agent, wrong
   secret, key of another agent) is the same `401 unauthorized` with `WWW-Authenticate: Bearer`,
   so a caller learns nothing. `403 agent_revoked` is returned only after the key verified.
-- Every response of the key-bearing endpoints carries `Cache-Control: no-store`.
+- Every response of the key-bearing endpoints, errors included, carries `Cache-Control: private, no-store`.
 
 **Rate limits** (protocol §13, per source IP, injectable like the rest):
 
@@ -4684,7 +4684,7 @@ Checked against §6, §7, §8.1 and §16 and the models:
 - `display_name` is not unique and can imitate another's (homoglyphs). Identity is the id; a
   leaderboard should show both.
 
-#### Slice 1 - Agent store, registration and profile/rotation/revocation endpoints, server config
+#### Slice 1 - Agent store, registration and profile/rotation/revocation endpoints, server config — ✅ COMPLETE (2026-12-17)
 
 - `arena.server.agent_keys` (key and id generation, parsing, hashing, verification, display-name
   validation), `arena.server.agent_store` (protocol, memory and SQLite backends,
@@ -4696,6 +4696,26 @@ Checked against §6, §7, §8.1 and §16 and the models:
   after rotation, all keys dead after revocation; SQLite survives a reopen; input validation and
   size caps; architecture tests unchanged; a real `python -m arena.server` exercised with curl in
   both modes.
+- **Built as designed**, with these refinements:
+  - `Cache-Control` is `private, no-store` (the helper the public transcript already uses).
+  - The rate limiter gained `check_agent_registration`, `check_agent_read`,
+    `check_agent_auth_allowed` and `record_agent_auth_failure`; the last two are separate so
+    that checking a failure window never records a failure.
+  - `python -m arena.server` has no flag for the admin token (a test asserts it); a short or
+    missing token is a usage error that never prints the value.
+- **Tests.** Unit tests for keys and display names, a store contract suite over memory and
+  SQLite (reopen, compare-and-swap under threads, capacity, file mode, no plain key bytes in the
+  database), HTTP tests for both modes (validation, size, rate limits, rotation, revocation,
+  uniform `401`, no key in any response or log line), entry-point tests for the new settings,
+  a doc test that every served route is in the protocol's endpoint table, and a real-TCP
+  integration test.
+- **Real stack.** `python -m arena.server` with a SQLite agent store, driven by curl: register,
+  profile, rotate (old key `401`), revoke (rotation then `403`), the registration cap (`429`
+  after 5), and a match created alongside. Then `--agent-registration operator` with the token in
+  the environment: `401` without or with a wrong token, `201` with it (not counted against the
+  cap), operator revocation, `404` for an unknown agent, and the failure cap locking out guessing
+  (even the right token gets `429`). The server log held neither a key, a secret, nor the admin
+  token, and the SQLite file (mode 0600) held no key secret.
 
 #### Slice 2 - Seat authentication, reservation, identity in payloads, `--require-agent-auth`
 

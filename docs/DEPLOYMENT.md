@@ -288,6 +288,20 @@ Every setting is a flag of `python -m arena.server` and an environment variable;
 | `ARENA_TRANSCRIPT_MAX_RECORD_BYTES` | `--transcript-max-record-bytes` | 8 MiB (4 MiB for `memory`) | Largest single transcript kept |
 | `ARENA_CLIENT_IP_HEADER` | `--client-ip-header` | unset | Header with the client address, set by your proxy |
 | `ARENA_PUBLIC_URL` | `--public-url` | unset | The server's public URL, e.g. `https://arena.example.com`; seat URLs are built on it |
+| `ARENA_AGENT_REGISTRATION` | `--agent-registration` | `open` | `open` (anyone may `POST /agents`, rate limited per IP) or `operator` (needs the admin token) |
+| `ARENA_ADMIN_TOKEN` | none (environment only) | unset | The operator's secret, at least 32 characters. Required for `operator` registration; it can also revoke any agent. Never a flag, never logged |
+| `ARENA_AGENT_STORE` | `--agent-store` | `memory` | `memory` (agents and keys are lost on restart) or `sqlite:PATH` |
+| `ARENA_MAX_AGENTS` | `--max-agents` | `100000` | Most agents registered; `POST /agents` answers `503` beyond it |
+
+**Agent identities (Phase 43).** Agents are registered at `POST /agents` (protocol §4.2). With
+the default `memory` store every agent and key disappears on a restart, so use
+`--agent-store sqlite:/data/agents.sqlite3` for anything that matters; the file holds only
+SHA-256 digests of the keys and is created readable by its owner alone. The same single-process
+rule as the transcript store applies. Generate the admin token with a password manager or
+`python -c "import secrets; print(secrets.token_urlsafe(32))"` and set it as a secret
+(`fly secrets set ARENA_ADMIN_TOKEN=...`), never in `fly.toml`. API keys travel in an
+`Authorization` header, so serve the API over TLS. The per-IP registration and failed-credential
+caps need `ARENA_CLIENT_IP_HEADER` behind a proxy, like the other per-IP caps.
 
 Retention is enforced on every read, so an expired transcript returns `404` at once. The byte cap
 is what stops a client that plays many long matches from filling the volume: keep it well below

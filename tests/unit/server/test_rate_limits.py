@@ -284,3 +284,52 @@ def test_released_slot_is_reusable() -> None:
             assert json.loads(ws0.receive_text())["type"] == "welcome"
 
     assert limiter.connection_count(match_id=match_id) == 0
+
+
+def test_agent_registration_sliding_window() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(max_agent_registrations_per_ip_per_min=2, time_fn=clock)
+    limiter.check_agent_registration(ip="a")
+    limiter.check_agent_registration(ip="a")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.check_agent_registration(ip="a")
+    assert exc.value.scope == "agent_registrations_per_ip"
+    limiter.check_agent_registration(ip="b")  # another address has its own window
+    clock.advance(61.0)
+    limiter.check_agent_registration(ip="a")
+
+
+def test_agent_reads_sliding_window() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(max_agent_reads_per_ip_per_min=1, time_fn=clock)
+    limiter.check_agent_read(ip="a")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.check_agent_read(ip="a")
+    assert exc.value.scope == "agent_reads_per_ip"
+    clock.advance(61.0)
+    limiter.check_agent_read(ip="a")
+
+
+def test_agent_auth_failures_are_recorded_separately_from_the_check() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(max_agent_auth_failures_per_ip_per_min=2, time_fn=clock)
+    for _ in range(10):  # checking records nothing
+        limiter.check_agent_auth_allowed(ip="a")
+    limiter.record_agent_auth_failure(ip="a")
+    limiter.check_agent_auth_allowed(ip="a")
+    limiter.record_agent_auth_failure(ip="a")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.check_agent_auth_allowed(ip="a")
+    assert exc.value.scope == "agent_auth_failures_per_ip"
+    limiter.check_agent_auth_allowed(ip="b")
+    clock.advance(61.0)
+    limiter.check_agent_auth_allowed(ip="a")
+
+
+def test_the_unlimited_limiter_covers_the_agent_caps() -> None:
+    limiter = RateLimiter.unlimited()
+    for _ in range(1000):
+        limiter.check_agent_registration(ip="a")
+        limiter.check_agent_read(ip="a")
+        limiter.record_agent_auth_failure(ip="a")
+        limiter.check_agent_auth_allowed(ip="a")
