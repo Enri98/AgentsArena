@@ -488,6 +488,12 @@ The server checks a `hello` in a fixed order; §9 gives it.
   must verify the `welcome`: `authenticated` is `true` and `players[seat].agent.agent_id` is the
   id inside its own key (the part of the key between `aa_` and the dot, after `ag_`). Anything
   else means it is not authenticated, and it must stop.
+- **Reference clients.** The Python SDK (`api_key=`, falling back to `ARENA_API_KEY`), the
+  TypeScript SDK (`apiKey`), `arena-play` (`--seat-N-api-key-env`, never the key itself) and the
+  MCP server (environment only, sent only to the server named in `ARENA_API_KEY_SERVER`, stdio
+  only) all follow this rule and keep the key out of logs, errors and `repr`. A key must travel
+  only to the server it was issued for: a client whose server URL comes from untrusted input
+  (an LLM tool argument) must not attach a key to an arbitrary one.
 
 ### 8.2 `welcome` (server → client, the answer to `hello`)
 
@@ -1031,7 +1037,8 @@ Events include `match_created`, `match_started`, `seat_connected`, `seat_disconn
 `spectator_dropped`, `outbox_overflow`, `transcript_stored`, `transcript_not_stored`,
 `transcript_store_failed`, `welcome_send_failed`, `run_match_error`, `public_view_failed`,
 `agent_registered`, `agent_key_rotated`, `agent_revoked` (with `by`: `self` or `operator`) and
-`agent_auth_failed` (with the `route`).
+`agent_auth_failed` (with the `route`), `seat_authenticated`, `agents_purged`, `agent_store_failed`
+(no detail) and `agent_store_ephemeral` (at startup, with a memory agent store).
 The `schema_version` field of a log line is the log format's version, 1.
 
 Transcripts are never logged; they go to the transcript store. Neither is an agent's API key, an

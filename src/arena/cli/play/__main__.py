@@ -187,6 +187,23 @@ def _run_remote(
             )
             return 2
 
+    # Keys are read and checked before the match is created, so a missing or
+    # malformed one leaves no match waiting. Nothing here prints a key.
+    from arena.sdk import SdkError
+    from arena.sdk._identity import read_key_from_env
+
+    api_keys: list[Any] = []
+    for seat in (0, 1):
+        env_name = getattr(args, f"seat_{seat}_api_key_env", None)
+        if env_name is None:
+            api_keys.append(False)
+            continue
+        try:
+            api_keys.append(read_key_from_env(env_name))
+        except SdkError as exc:
+            sys.stderr.write(f"Error: seat {seat} --api-key-env {env_name}: {exc}\n")
+            return 2
+
     http_base = _ws_to_http(args.server_url.rstrip("/"))
 
     config_dict = config.model_dump(mode="json") if hasattr(config, "model_dump") else {}
@@ -220,6 +237,7 @@ def _run_remote(
         results = run_remote_seats_sync(
             [seat_0_url, seat_1_url],
             [choose0, choose1],
+            api_keys,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: remote match failed: {exc}\n")
@@ -335,6 +353,21 @@ def main(argv: list[str] | None = None) -> int:
             "in-process. Ollama probe is still performed locally before connecting."
         ),
     )
+    for seat in (0, 1):
+        parser.add_argument(
+            f"--seat-{seat}-api-key-env",
+            nargs="?",
+            const="ARENA_API_KEY",
+            default=None,
+            dest=f"seat_{seat}_api_key_env",
+            metavar="NAME",
+            help=(
+                f"Remote play only: authenticate seat {seat} as an agent, with the API key "
+                "read from this environment variable (default name: ARENA_API_KEY). The key "
+                "itself is deliberately not an argument: it would sit in shell history and "
+                "`ps`. Without it the seat plays anonymously."
+            ),
+        )
     args = parser.parse_args(argv)
 
     cli_adapter = CLI_GAME_ADAPTERS[args.game]

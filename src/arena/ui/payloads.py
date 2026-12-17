@@ -20,6 +20,20 @@ JSONMapping: TypeAlias = dict[str, JsonValue]
 UI_ADAPTER_SCHEMA_VERSION: Final = 1
 
 
+class UIScreenAgentPayload(BaseModel):
+    """The verified agent in a seat (wire v5). Public in every view.
+
+    ``display_name`` is not unique and can imitate another agent's: a renderer
+    shows it with ``agent_id`` beside it, and uses this name (the server's), never
+    the client-chosen ``label``, to say who the agent is.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    agent_id: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+
+
 class UIScreenPlayerPayload(BaseModel):
     """Player identity and seat data for screen-level consumers."""
 
@@ -28,6 +42,16 @@ class UIScreenPlayerPayload(BaseModel):
     player_id: str = Field(min_length=1)
     seat: int = Field(ge=0)
     label: str | None = None
+    #: v5 transcripts: the verified agent, or ``None`` (anonymous, or an older transcript).
+    agent: UIScreenAgentPayload | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_agent(self, handler: Any) -> Any:
+        # An anonymous seat keeps the pre-v5 screen shape, byte for byte.
+        data = handler(self)
+        if self.agent is None:
+            data.pop("agent", None)
+        return data
 
 
 class UIScreenAbortPayload(BaseModel):
@@ -315,6 +339,13 @@ def _dump_players(
             player_id=player.player_id,
             seat=player.seat,
             label=player.label,
+            agent=(
+                UIScreenAgentPayload(
+                    agent_id=player.agent.agent_id, display_name=player.agent.display_name
+                )
+                if player.agent is not None
+                else None
+            ),
         )
         for player in sorted(players, key=lambda player: player.seat)
     ]

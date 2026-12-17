@@ -18,7 +18,7 @@ document and those tests disagree, the tests win and this document is wrong.
 | CLI | `arena.cli` | `arena.core`, `arena.games`, `arena.adapters.in_process`, `arena.runtime`, `arena.ui`, `arena.agents`, and `arena.sdk` for `--server-url` |
 | Local agents | `arena.agents.ollama` | `arena.core`, `arena.games`, `arena.cli` (board renderers, the remote-seat helper); not `match`, `adapters`, `runtime`, `ui` |
 | Server | `arena.server` | everything below it except `arena.sdk` and `arena.cli` |
-| Python SDK | `arena.sdk` | `arena.core`, `arena.games`, `arena.adapters.websocket` (not `match`, `adapters.in_process`, `runtime`, `ui`, `cli`, `server`) |
+| Python SDK | `arena.sdk` (agent keys in `arena.sdk._identity`, HTTP helpers in `arena.sdk.agents`, standard library only) | `arena.core`, `arena.games`, `arena.adapters.websocket` (not `match`, `adapters.in_process`, `runtime`, `ui`, `cli`, `server`) |
 | MCP server | `arena.mcp` | `arena.sdk`, `arena.core`, `arena.games` |
 | Contract suite | `arena.testing` | `arena.core`, `arena.match` |
 
@@ -65,6 +65,11 @@ The serialized payload contract for agents that run in the same process:
   typed actions through the game serializer.
 
 It adds no networking, subprocesses, persistence, deadlines, auth or UI payloads.
+
+Agent identity (Phase 43) lives in `arena.server` (the store, key checks and seat authentication).
+Below it, `arena.runtime` carries only the additive `AgentRef` on a `PlayerRecord` (a verified
+id and name, public in every view) and `arena.ui` shows it; neither knows what a key is. The
+SDKs hold keys but stay game-agnostic.
 
 ## `arena.adapters.websocket`
 

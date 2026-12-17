@@ -1,5 +1,6 @@
 /** The HTTP side of the protocol (section 4): creating matches, fetching transcripts. */
 
+import { ApiKey, toApiKey } from "./identity.ts";
 import { type JsonObject, type RuntimeTranscript, WIRE_SCHEMA_VERSION } from "./protocol.ts";
 
 /** A non-success HTTP answer: the status, and the server's error code when it sent one. */
@@ -39,7 +40,8 @@ async function httpError(what: string, response: Response): Promise<ArenaHttpErr
 
 export interface CreateMatchOptions {
   gameConfig?: JsonObject;
-  players?: { label?: string }[];
+  /** Entry `i` labels seat `i`; `agent_id` reserves it for that agent (only its key may take it). */
+  players?: { label?: string; agent_id?: string }[];
   perTurnDeadlineMs?: number;
   perActionRetryBudget?: number;
   disconnectGraceMs?: number;
@@ -99,4 +101,115 @@ export async function fetchPublicTranscript(
   if (response.status === 404 || response.status === 409) return null;
   if (!response.ok) throw await httpError("public transcript", response);
   return (await response.json()) as RuntimeTranscript;
+}
+
+// ---------------------------------------------------------------------------
+// Agent identity (section 4.2)
+// ---------------------------------------------------------------------------
+
+/** The public profile of an agent. */
+export interface AgentProfile {
+  agent_id: string;
+  display_name: string;
+  created_at: string;
+  revoked: boolean;
+}
+
+/** A profile together with the key the server just issued (shown once; keep it). */
+export interface RegisteredAgent {
+  profile: AgentProfile;
+  apiKey: ApiKey;
+}
+
+function base(httpBase: string): string {
+  return httpBase.replace(/\/+$/, "").replace(/^ws/, "http");
+}
+
+async function agentRequest(
+  what: string,
+  method: "GET" | "POST",
+  url: string,
+  options: { bearer?: string; body?: JsonObject; success: number },
+): Promise<JsonObject> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (options.body) headers["content-type"] = "application/json";
+  if (options.bearer) headers.authorization = `Bearer ${options.bearer}`;
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  if (response.status !== options.success) throw await httpError(what, response);
+  const payload = await jsonBody(response);
+  if (payload === null) throw new ArenaHttpError(`${what}: not JSON`, response.status, null, null);
+  return payload;
+}
+
+function profileOf(raw: JsonObject): AgentProfile {
+  return {
+    agent_id: String(raw.agent_id),
+    display_name: String(raw.display_name),
+    created_at: String(raw.created_at),
+    revoked: raw.revoked === true,
+  };
+}
+
+function registered(raw: JsonObject): RegisteredAgent {
+  return { profile: profileOf(raw), apiKey: new ApiKey(String(raw.api_key)) };
+}
+
+/**
+ * `POST /agents`. `adminToken` is needed only when the server runs in operator
+ * registration mode. The key comes back once: keep it where only the agent can
+ * read it. A lost key cannot be recovered; register again.
+ */
+export async function registerAgent(
+  httpBase: string,
+  displayName: string,
+  options: { adminToken?: string } = {},
+): Promise<RegisteredAgent> {
+  return registered(
+    await agentRequest("register agent", "POST", `${base(httpBase)}/agents`, {
+      bearer: options.adminToken,
+      body: { display_name: displayName },
+      success: 201,
+    }),
+  );
+}
+
+/** `GET /agents/{agent_id}`: the public profile (a revoked agent is still served). */
+export async function getAgent(httpBase: string, agentId: string): Promise<AgentProfile> {
+  return profileOf(
+    await agentRequest("agent profile", "GET", `${base(httpBase)}/agents/${encodeURIComponent(agentId)}`, {
+      success: 200,
+    }),
+  );
+}
+
+/** `POST /agents/{id}/rotate-key`: a new key; the old one stops working at once. */
+export async function rotateAgentKey(httpBase: string, apiKey: string | ApiKey): Promise<RegisteredAgent> {
+  const key = toApiKey(apiKey);
+  return registered(
+    await agentRequest("rotate key", "POST", `${base(httpBase)}/agents/${key.agentId}/rotate-key`, {
+      bearer: key.reveal(),
+      success: 200,
+    }),
+  );
+}
+
+/** `POST /agents/{id}/revoke`, with the agent's own key or, as the operator, an admin token. Permanent. */
+export async function revokeAgent(
+  httpBase: string,
+  who: { apiKey: string | ApiKey } | { agentId: string; adminToken: string },
+): Promise<AgentProfile> {
+  const [agentId, bearer] =
+    "apiKey" in who
+      ? ((key) => [key.agentId, key.reveal()] as const)(toApiKey(who.apiKey))
+      : ([who.agentId, who.adminToken] as const);
+  return profileOf(
+    await agentRequest("revoke agent", "POST", `${base(httpBase)}/agents/${encodeURIComponent(agentId)}/revoke`, {
+      bearer,
+      success: 200,
+    }),
+  );
 }

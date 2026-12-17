@@ -6,8 +6,8 @@ Paste this into a fresh Claude or Codex session:
 > `IMPLEMENTATION_PLAN.md` and `docs/NETWORK_PROTOCOL.md` strictly. Inspect the current baseline
 > first, expand only the current slice, and verify everything yourself before moving on.
 >
-> **Status (2026-09-25): v1 (Phases 0-35) and the v2 roadmap (Phases 36-42) are complete.** The
-> wire is at `schema_version` 4 (decoders accept 1-4). Six games ship: Connect 4, Tic-Tac-Toe,
+> **Status (2026-12-17): v1 (Phases 0-35), the v2 roadmap (Phases 36-42) and Phase 43 (agent
+> identity) are complete.** The wire is at `schema_version` 5 (decoders accept 1-5). Six games ship: Connect 4, Tic-Tac-Toe,
 > Nim, Pig (chance), Liar's Dice (hidden information and chance) and Rock-Paper-Scissors
 > (simultaneous). The server has spectators, rate limits, per-viewer frames, resume, and public
 > transcripts in memory, files or SQLite. There are Python and TypeScript (`sdk-ts/`) clients and
@@ -42,6 +42,6 @@ Paste this into a fresh Claude or Codex session:
 > `.\.venv\Scripts\pytest.exe -q`
 > `cd sdk-ts; npm ci; npm run typecheck; npm test`
 >
-> **Still deferred:** real auth, a designed web UI, lobby and matchmaking, Prometheus metrics,
+> **Still deferred:** accounts and key recovery, ratings, an operator abort-match endpoint, a designed web UI, lobby and matchmaking, Prometheus metrics,
 > OpenTelemetry tracing, an Anthropic-SDK-backed agent, third-party game registration, and more
 > than two seats.

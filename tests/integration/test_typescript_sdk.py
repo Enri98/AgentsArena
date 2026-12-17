@@ -90,3 +90,32 @@ def test_the_typescript_sdk_reports_aborts_and_refusals() -> None:
         "spectate_aborted": "aborted:turn_deadline_expired",
         "pending_timers": 0,
     }
+
+
+def test_the_typescript_sdk_authenticates_seats_and_manages_agents() -> None:
+    """Agent identity (Phase 43): register, play with keys (one seat reserved), read the
+    identities from the public transcript, see the protocol's refusals, rotate and revoke."""
+
+    app = create_app(rate_limiter=RateLimiter.unlimited(), require_agent_auth=True)
+    with serve(app) as server:
+        completed = subprocess.run(
+            [NODE, "test/live/identity.ts", server.http_base_url],
+            cwd=SDK,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    assert completed.returncode == 0, completed.stderr
+    summary = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert summary == {
+        "profile": "alice-ts",
+        "played": ["finished", "finished"],
+        "seat_agents": ["alice", "bob"],
+        "public_names": ["alice-ts", "bob-ts"],
+        "other_agent_on_reserved_seat": "closed:4403:seat_reserved",
+        "forged_key": "closed:4401:invalid_agent_key",
+        "old_key_after_rotation": "http:401",
+        "revoked": True,
+        "revoked_agent_joining": "closed:4401:agent_revoked",
+        "secret_in_output": False,
+    }

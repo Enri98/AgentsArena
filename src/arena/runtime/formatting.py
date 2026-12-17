@@ -127,14 +127,17 @@ def _ensure_report_payloads_match(
 
 
 def _format_players(players: Iterable[JSONMapping]) -> list[str]:
-    return [
-        (
-            f"- seat {player['seat']}: "
-            f"{player['label'] or '<unlabeled>'} "
-            f"({player['player_id']})"
+    lines: list[str] = []
+    for player in sorted(players, key=lambda player: cast(int, player["seat"])):
+        line = (
+            f"- seat {player['seat']}: {player['label'] or '<unlabeled>'} ({player['player_id']})"
         )
-        for player in sorted(players, key=lambda player: cast(int, player["seat"]))
-    ]
+        agent = player.get("agent")
+        if isinstance(agent, dict):
+            # Wire v5: the verified agent (the id beside the name: names are not unique).
+            line += f" agent {agent['display_name']} [{agent['agent_id']}]"
+        lines.append(line)
+    return lines
 
 
 def _format_abort(abort: RuntimeAbortPayload) -> list[str]:

@@ -385,7 +385,9 @@ def test_junk_from_an_address_cannot_block_the_operators_emergency_revoke() -> N
     with TestClient(_app(admin_token=ADMIN, rate_limiter=limiter)) as client:
         agent = _register(client)
         url = f"/agents/{agent['agent_id']}/revoke"
-        junk = [_bearer("junk"), _bearer(agent["api_key"][:-1] + "A"), _bearer("x" * 50)]
+        real = agent["api_key"]
+        wrong = real[:-1] + ("B" if real[-1] == "A" else "A")  # never the real key
+        junk = [_bearer("junk"), _bearer(wrong), _bearer("x" * 50)]
         for _ in range(4):
             for headers in junk:
                 assert client.post(url, headers=headers).status_code in (401, 429)

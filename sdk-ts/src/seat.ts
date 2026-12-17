@@ -5,6 +5,7 @@
  */
 
 import { Connection } from "./connection.ts";
+import { type ApiKey, checkSeatIsAuthenticated, toApiKey } from "./identity.ts";
 import {
   CLIENT_NAME,
   CLIENT_VERSION,
@@ -25,6 +26,14 @@ export interface ConnectOptions {
   resumeToken?: string;
   /** How long to wait for the socket to open and then for `welcome`, in ms (default 10 000 each). */
   handshakeTimeoutMs?: number;
+  /**
+   * The agent key (`aa_<id>.<secret>`) to authenticate this seat with, sent in
+   * `hello.auth` and nowhere else. With a key the client **fails closed**: unless
+   * `welcome` says the server verified this seat as the key's own agent, the
+   * socket is closed and an `AuthenticationError` is thrown before any move.
+   * Omit it to play anonymously (use `apiKeyFromEnv()` to read `ARENA_API_KEY`).
+   */
+  apiKey?: string | ApiKey;
 }
 
 /** A fresh turn id. `crypto.randomUUID` is missing outside secure contexts (plain http pages). */
@@ -47,16 +56,22 @@ export class SeatSession {
   /** Connect to a seat URL (`.../matches/{id}/play?seat=N`) and say hello. */
   static async connect(url: string, seat: number, options: ConnectOptions = {}): Promise<SeatSession> {
     const timeoutMs = options.handshakeTimeoutMs ?? 10_000;
+    const key = options.apiKey === undefined ? null : toApiKey(options.apiKey); // before opening anything
     const connection = await Connection.open(url, timeoutMs);
     try {
-      return new SeatSession(connection, await SeatSession.#handshake(connection, seat, options));
+      return new SeatSession(connection, await SeatSession.#handshake(connection, seat, options, key));
     } catch (error) {
       connection.close(); // never leave a socket open behind a failed handshake
       throw error;
     }
   }
 
-  static async #handshake(connection: Connection, seat: number, options: ConnectOptions): Promise<WelcomeBody> {
+  static async #handshake(
+    connection: Connection,
+    seat: number,
+    options: ConnectOptions,
+    key: ApiKey | null,
+  ): Promise<WelcomeBody> {
     connection.send({
       type: "hello",
       schema_version: WIRE_SCHEMA_VERSION,
@@ -65,7 +80,7 @@ export class SeatSession {
         client_name: CLIENT_NAME,
         client_version: CLIENT_VERSION,
         supported_schema_versions: [...SUPPORTED_SCHEMA_VERSIONS],
-        auth: null,
+        auth: key === null ? null : { type: "agent_key", key: key.reveal() },
         requested_seat: seat,
         resume_token: options.resumeToken ?? null,
       },
@@ -77,6 +92,7 @@ export class SeatSession {
     if (first.payload.seat !== seat) {
       throw new ProtocolError(`asked for seat ${seat}, got seat ${first.payload.seat}`);
     }
+    if (key !== null) checkSeatIsAuthenticated(first.payload, seat, key);
     return first.payload;
   }
 

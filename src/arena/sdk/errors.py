@@ -22,7 +22,19 @@ class SchemaVersionError(ProtocolError):
 
 
 class UnauthorizedError(ProtocolError):
-    """Close code 4401 — reserved for v2 auth."""
+    """Close code 4401: the agent key was missing, wrong or revoked (``reason`` says which)."""
+
+
+class SeatReservedError(ProtocolError):
+    """Close code 4403: the seat is reserved for another agent (or needs a key)."""
+
+
+class AuthenticationError(SdkError):
+    """The client holds an API key but the seat is not verifiably that agent.
+
+    Raised before any move is made: the key is malformed, or the server ignored it
+    (an older server), or reported another agent. The message never contains the key.
+    """
 
 
 class MatchNotFoundError(ProtocolError):
@@ -58,6 +70,16 @@ class MatchAbortedError(SdkError):
         super().__init__(f"Match aborted: {abort_body}")
 
 
+class AgentApiError(SdkError):
+    """An agent HTTP endpoint (register, profile, rotate, revoke) answered an error."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        self.status = status
+        self.code = code
+        self.message = message
+        super().__init__(f"{status} {code}: {message}")
+
+
 class ActionRejectedError(SdkError):
     """Raised by send_action() when the server returns action_rejected (retries exhausted)."""
 
@@ -76,6 +98,7 @@ CLOSE_CODE_MAP: dict[int, type[ProtocolError]] = {
     4401: UnauthorizedError,
     4408: HeartbeatTimeoutError,
     4409: SeatTakenError,
+    4403: SeatReservedError,
     4410: MatchNotFoundError,
     4422: MalformedEnvelopeError,
     4429: RateLimitedError,
@@ -91,6 +114,8 @@ def close_code_to_error(code: int, reason: str) -> ProtocolError:
 
 __all__: Sequence[str] = [
     "ActionRejectedError",
+    "AgentApiError",
+    "AuthenticationError",
     "CLOSE_CODE_MAP",
     "HandshakeError",
     "HeartbeatTimeoutError",
@@ -101,6 +126,7 @@ __all__: Sequence[str] = [
     "RateLimitedError",
     "SchemaVersionError",
     "SdkError",
+    "SeatReservedError",
     "SeatTakenError",
     "ServerError",
     "UnauthorizedError",

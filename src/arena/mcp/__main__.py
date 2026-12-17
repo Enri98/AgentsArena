@@ -47,6 +47,15 @@ def main() -> None:
                 "Only expose on trusted networks. v1 scope.",
                 file=sys.stderr,
             )
+        import os
+
+        if os.environ.get("ARENA_API_KEY"):
+            print(
+                "NOTE: ARENA_API_KEY is ignored over HTTP/SSE (the endpoint has no "
+                "authentication, so a key held here would let any caller play as the "
+                "agent). Use stdio for an authenticated agent.",
+                file=sys.stderr,
+            )
         from arena.mcp.server import run_http
 
         run_http(host=host, port=args.port)

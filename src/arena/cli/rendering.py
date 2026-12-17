@@ -88,6 +88,10 @@ def _render_players(status: Mapping[str, Any]) -> str:
     for player in status["players"]:
         seat = player["seat"]
         label = player.get("label") or player["player_id"]
+        agent = player.get("agent")
+        if agent:
+            # The server's name for the agent, with its id: names are not unique.
+            label = f"{agent['display_name']} [{agent['agent_id']}]"
         marker = ""
         if lifecycle == "running" and current_seat == seat:
             marker = f" {CYAN}*{RESET}"

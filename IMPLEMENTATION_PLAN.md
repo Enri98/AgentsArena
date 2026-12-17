@@ -4486,9 +4486,9 @@ Review findings, all fixed:
 
 ---
 
-### Phase 43 - Agent identity — 🚧 IN PROGRESS (2026-12-17)
+### Phase 43 - Agent identity — ✅ COMPLETE (2026-12-17)
 
-Status: **in progress.** Slices 1 and 2 are complete; slice 2 awaits review before slice 3.
+Status: **complete** (2026-12-17): slices 1, 2 and 3 are done; the final review is next.
 
 Objective:
 - give an agent a durable, verifiable identity, so a later phase can attach ratings and a
@@ -4808,16 +4808,61 @@ match transcript inside (`arena.match`) stays at 4. The earlier "sidecar, no bum
 - **Docs still to do in slice 3 (not done here):** README, `CLAUDE.md`, `AGENTS.md`, handoff,
   CHANGELOG (the `CLAUDE.md` files are not edited by the coder agent; flag for the owner).
 
-#### Slice 3 - Clients, docs, real-stack run
+#### Slice 3 - Clients, docs, real-stack run — ✅ COMPLETE (2026-12-17)
 
-- Python SDK, TypeScript SDK, CLI and MCP clients; `docs/NETWORK_PROTOCOL.md` (§1, §8.1, §8.2,
-  §9, §16, §17, Appendix A), README, `CLAUDE.md`, `AGENTS.md`, handoff doc, CHANGELOG.
-- Acceptance: each client plays an authenticated match against the real server; MCP never takes
-  a key as a tool argument (asserted); every doc claim checked against the code; a real-stack
-  run of `python -m arena.server --require-agent-auth` with two authenticated agents.
-
-Decided by Enri (2026-12-17): identity goes in the public transcript (wire v5); display names are
-not unique; revoking an agent blocks resume and new joins only.
+- **Python SDK.** `Session.connect(..., api_key=)` and `connect(..., api_key=)`: a string or an
+  `ApiKey`, falling back to `ARENA_API_KEY` when omitted; `False` plays anonymously even if the
+  variable is set. The key is sent only in `hello.auth`. The id is parsed locally; after the
+  `welcome` the session **fails closed** (`AuthenticationError`, socket closed, before any move)
+  unless `authenticated` is true and `players[seat].agent.agent_id` is the key's id, also on
+  `reconnect`. `ApiKey` has no secret in `repr`, `str` or pickle. `arena.sdk.agents` (standard
+  library only): `register_agent`, `get_agent`, `rotate_agent_key`, `revoke_agent`
+  (own key, or `agent_id` + admin token); errors are `AgentApiError` and never carry a
+  credential. New error classes `SeatReservedError` (4403) and `AuthenticationError`.
+- **TypeScript SDK 0.3.0.** `ConnectOptions.apiKey`, `ApiKey`, `AuthenticationError`,
+  `apiKeyFromEnv`, `checkSeatIsAuthenticated`, `registerAgent`, `getAgent`, `rotateAgentKey`,
+  `revokeAgent`, `createMatch` `players[i].agent_id`, the v5 types, `examples/play_seat.ts`, and a
+  README section. No env fallback (explicit, and browsers have none); no Node-only import.
+- **CLI.** `arena-play --seat-0-api-key-env [NAME]` / `--seat-1-api-key-env [NAME]` (no name:
+  `ARENA_API_KEY`). Keys are read and validated before the match is created; a seat without the
+  flag plays anonymously even if the variable is set (two seats, two keys: a default would have
+  presented one key twice). There is deliberately no flag that takes a key.
+- **MCP.** The key comes from the server's environment (`ARENA_API_KEY`) and is sent **only** to
+  the server named in `ARENA_API_KEY_SERVER` (host and port, ws/http alike). The model chooses
+  `join_match`'s `server_url`, so an unmatched URL gets no key and plays anonymously; the result
+  says `agent_key: "sent" | "server_mismatch" | "not_configured"` and `agent_id`, never the key.
+  Stdio only: the HTTP/SSE endpoint has no authentication, so it ignores the variable (and says
+  so). No tool takes a credential argument (asserted).
+- **UI and replay.** `arena.ui` players gain an optional `agent` (omitted for an anonymous seat,
+  so existing screens are byte-for-byte unchanged); `arena-replay` and the plain-text transcript
+  show `name [agent_id]`, never the client label, for v5 transcripts; older transcripts still
+  render.
+- **Docs.** NETWORK_PROTOCOL.md (§8.1.1 client rules, join deadline, §13, abort reason, log events,
+  Appendix A), README ("Agent identity", MCP config), `AGENTS.md`, `docs/ADDING_A_GAME.md`,
+  `docs/MATCH_ARENA_HANDOFF.md` (state, gaps, deferred), `docs/NEXT_SESSION_PROMPT.md`,
+  `docs/ADAPTER_BOUNDARIES.md`, `docs/DEPLOYMENT.md`, `fly.toml`, CHANGELOG. **Left for the
+  owner:** the repo's `CLAUDE.md` still says wire `schema_version` 4 (line 57) and has no Phase 43
+  entry; the coder agent does not edit it.
+- **Tests.** `tests/integration/test_sdk_agent_identity.py` (helpers against a real server, two
+  keyed seats and the public transcript, env fallback, wrong and reserved-seat refusals,
+  fail-closed against a stub server for three kinds of non-authenticating welcome, the CLI),
+  `tests/integration/test_mcp_agent_identity.py`, `tests/unit/ui/test_agent_identity.py`, the
+  TypeScript unit tests and a live TypeScript script run by `test_typescript_sdk.py`.
+- **Real stack (2026-12-17).** `ARENA_REQUIRE_AGENT_AUTH=1 python -m arena.server --transcript-store
+  sqlite:DIR/t.sqlite3`: the agent store defaulted to `DIR/agents.sqlite3` (all three files 0600).
+  Two registered agents (reserved seats) played tic-tac-toe, seat 0 by the Python SDK with its
+  key, seat 1 by `node sdk-ts/examples/play_seat.ts` with its key (from the environment), and a
+  TypeScript spectator watching: both seats finished; the spectator's final transcript, the
+  Python seat's transcript and `GET /matches/{id}/public-transcript` (v5) all showed both agents;
+  `python -m arena.cli --status ... --transcript ...` (arena-replay) rendered `Seat 0: alice-py
+  [ag_...]` and `Seat 1: bob-ts [ag_...]`. A stub server answering `welcome.authenticated=false`
+  made both the Python SDK (`AuthenticationError`) and `play_seat.ts` (exit 3) stop before a
+  move. No key or secret in any client output, the public transcript, the replay or the server log;
+  no traceback. (A spectator attached before the seats join sees no identity in its `welcome`: a
+  reservation is not shown until taken; it learns them from the final transcript. Remote
+  `arena-play` writes only `transcript.json`; the check built the status file from the public
+  transcript, so `arena-replay` of a remote match still needs a `status.json`: a possible
+  follow-up.)
 
 Deferred: an operator abort-match endpoint (abort a running match by id, admin token).
 

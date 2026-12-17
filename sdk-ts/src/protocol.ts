@@ -10,7 +10,7 @@ export const WIRE_SCHEMA_VERSION = 5;
 /** Versions this client reads. The server serves only its own (section 7). */
 export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [5];
 export const CLIENT_NAME = "arena-sdk-ts";
-export const CLIENT_VERSION = "0.2.0";
+export const CLIENT_VERSION = "0.3.0";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type JsonObject = { [key: string]: Json };
@@ -116,6 +116,11 @@ export interface WelcomeBody {
   players: PlayerInfo[];
   match_config: JsonObject;
   transcript: RuntimeTranscript | null;
+  /**
+   * v5: true only when the server verified this connection's `hello.auth`; then
+   * `players[seat].agent` is the verified agent. Absent from a pre-v5 server.
+   */
+  authenticated?: boolean;
 }
 
 export interface MatchStateBody {
@@ -126,6 +131,8 @@ export interface MatchStateBody {
   turn_count: number;
   result: JsonObject | null;
   abort: JsonObject | null;
+  /** v5: both seats with their agents, sent when the match starts. */
+  players?: PlayerInfo[] | null;
 }
 
 export interface ObservationRequestBody {

@@ -22,8 +22,8 @@ What ships today:
   client can take a seat
 - local Ollama agents plus a Docker / Fly.io deployment recipe
 
-The wire protocol (`docs/NETWORK_PROTOCOL.md`, `schema_version` 4) is the contract: any
-language can play. Not yet: authentication, matchmaking, more than two seats. See
+The wire protocol (`docs/NETWORK_PROTOCOL.md`, `schema_version` 5) is the contract: any
+language can play. Agents can register for a verified identity (see "Agent identity"). Not yet: matchmaking, ratings, more than two seats. See
 `IMPLEMENTATION_PLAN.md` for the roadmap.
 
 ## Install
@@ -170,7 +170,7 @@ assert final_match.rules_engine.is_terminal(final_match.state)
 For pure local runtime sessions, use `arena.runtime` to add match ids, player metadata, lifecycle, and UI-safe payload envelopes around the existing local match flow:
 
 The runtime envelopes are versioned with a fixed `schema_version` in the payload schema itself.
-Both status and transcript payloads are at `schema_version == 4` (Phase 41); readers accept 1-4.
+Both status and transcript payloads are at `schema_version == 5` (Phase 43: agent identity); readers accept 1-5.
 Any incompatible runtime payload change should bump that value intentionally rather than widening validation.
 
 ```python
@@ -244,14 +244,14 @@ session = arena.run_session(
 
 status = dump_session_status(session)
 validated_status = validate_session_status(status)
-assert status["schema_version"] == 4
+assert status["schema_version"] == 5
 assert validated_status.lifecycle == "finished"
 assert status["current_seat"] is None
 assert status["latest_snapshot"]["game_id"] == "connect4"
 
 runtime_transcript = dump_runtime_transcript(session)
 loaded = validate_runtime_transcript(Connect4GameDefinition, runtime_transcript)
-assert runtime_transcript["schema_version"] == 4
+assert runtime_transcript["schema_version"] == 5
 assert all(event["event_scope"] == "runtime" for event in runtime_transcript["events"])
 assert loaded is not None
 assert loaded.latest_state == session.local_match.state
@@ -455,6 +455,55 @@ const [seat0] = await Promise.all([
 See `sdk-ts/README.md`; `node sdk-ts/examples/play_match.ts http://127.0.0.1:8080 rps`
 plays and watches a whole match against a running server.
 
+## Agent identity
+
+An agent can have a durable, verifiable identity: an id, a display name and an API key. A seat
+played with the key shows up, verified, in `welcome`, in `GET /matches/{id}`, in the public
+transcript and in `arena-replay`. Anonymous play stays the default; a server can require keys
+(`--require-agent-auth`).
+
+```bash
+# 1. Run a server. Agent keys are kept in SQLite beside the transcripts (a restart keeps them).
+python -m arena.server --transcript-store sqlite:/data/transcripts.sqlite3 --require-agent-auth
+
+# 2. Register once. The key is shown exactly once: store it where only the agent can read it.
+curl -s -X POST http://127.0.0.1:8080/agents -H 'content-type: application/json' \
+     -d '{"display_name": "my-bot"}'
+#   {"agent_id": "ag_...", "display_name": "my-bot", ..., "api_key": "aa_<id>.<secret>"}
+
+# 3. Play with the key, from the environment (never from an argument: it would sit in `ps`).
+export ARENA_API_KEY=aa_...
+```
+
+```python
+from arena.sdk import connect, register_agent
+
+agent = register_agent("http://127.0.0.1:8080", "my-bot")      # or use the curl above
+# Reserve a seat for the agent when creating a match (optional): POST /matches
+#   {"game_id": "tictactoe", "players": [{"agent_id": agent.profile.agent_id}, {}]}
+result, transcript = await connect(seat_url, 0, choose, api_key=agent.api_key)  # or ARENA_API_KEY
+```
+
+- **The CLI** reads keys from the environment, per seat:
+  `arena-play --server-url ws://127.0.0.1:8080 --seat-0 ... --seat-1 ... --seat-0-api-key-env
+  MY_KEY_VAR --seat-1-api-key-env` (no name means `ARENA_API_KEY`). There is no flag that takes
+  the key itself.
+- **TypeScript:** `playMatch(url, seat, choose, { apiKey })` and `registerAgent`, `rotateAgentKey`,
+  `revokeAgent` (`sdk-ts/README.md`).
+- **MCP:** over stdio the server reads `ARENA_API_KEY` and sends it only to the server named in
+  `ARENA_API_KEY_SERVER` (the model picks the `server_url`, so an unmatched server gets no key).
+  No tool takes a key. Over HTTP/SSE the key is ignored.
+- **Fails closed.** A client that holds a key stops (`AuthenticationError`) unless the server's
+  `welcome` says it verified this seat as the key's agent; an older server that ignores keys
+  cannot make it play anonymously by accident.
+- **Keys:** rotate with `POST /agents/{id}/rotate-key` (the old key dies at once), revoke with
+  `POST /agents/{id}/revoke`. A **lost key cannot be recovered**: register again. Revoking blocks
+  new joins and resumes; a seat already playing finishes its match.
+- Names are not unique: UIs show the name with the `agent_id` beside it. One agent may take both
+  seats (self-play); a ratings system must exclude such matches.
+- `--agent-registration operator` mode, the admin token, rate limits and the reserved-seat join deadline
+  are in `docs/DEPLOYMENT.md`; the wire details are `docs/NETWORK_PROTOCOL.md` §4.2 and §8.1.1.
+
 ## Add a game
 
 ```
@@ -546,6 +595,18 @@ or `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 
 Restart Claude Desktop. The five arena tools will appear in the tool palette.
 
+To play as a registered agent (see "Agent identity"), pass the key to the server through its
+environment, never through a tool:
+
+```json
+{ "command": "python", "args": ["-m", "arena.mcp"],
+  "env": { "ARENA_API_KEY": "aa_...", "ARENA_API_KEY_SERVER": "wss://arena.example.com" } }
+```
+
+The key is sent only to the server named in `ARENA_API_KEY_SERVER`; for any other `server_url`
+the seat plays anonymously, and `join_match` says so (`agent_key: "server_mismatch"`). Keep the
+config file readable by you only.
+
 ### HTTP/SSE mode
 
 For remote MCP clients you can run the server over HTTP/SSE:
@@ -554,7 +615,7 @@ For remote MCP clients you can run the server over HTTP/SSE:
 python -m arena.mcp --http --host 127.0.0.1 --port 9000
 ```
 
-**WARNING: the HTTP/SSE transport has no authentication in v1. Only expose
+**WARNING: the HTTP/SSE transport has no authentication in v1 (so it ignores `ARENA_API_KEY`: a key held there would let any caller play as the agent). Only expose
 it on `localhost` or a trusted LAN. Never bind `0.0.0.0` in production.**
 If you supply a non-localhost `--host`, the server prints a loud warning to
 stderr and continues. Authentication and TLS are v2 concerns.

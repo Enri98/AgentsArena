@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from arena.sdk import Session
+from arena.sdk import ApiKey, Session
 from arena.sdk._events import (
     MatchAbortedEvent,
     MatchFinishedEvent,
@@ -14,6 +16,7 @@ from arena.sdk._events import (
     SdkEvent,
     TurnCommittedEvent,
 )
+from arena.sdk._identity import server_origin
 from arena.sdk.errors import MatchAbortedError, ProtocolError
 
 
@@ -39,14 +42,60 @@ class SessionHandle:
         return {"lifecycle": self.lifecycle, **state_body}
 
 
+API_KEY_SERVER_ENV = "ARENA_API_KEY_SERVER"
+
+
+def registry_from_environment(env: Mapping[str, str] | None = None) -> "SessionRegistry":
+    """A registry carrying the agent key from ``ARENA_API_KEY``, if one is set.
+
+    The key goes only to the server named by ``ARENA_API_KEY_SERVER`` (a URL such
+    as ``wss://arena.example.com``); without it the key is held but never sent.
+    Stdio only: an HTTP/SSE MCP server has no authentication of its own, so a key
+    held by it would let any caller play as the agent.
+    """
+
+    from arena.sdk._identity import resolve_api_key
+
+    source = env if env is not None else os.environ
+    key = resolve_api_key(None, env=source)
+    return SessionRegistry(api_key=key, api_key_server=source.get(API_KEY_SERVER_ENV) or None)
+
+
 class SessionRegistry:
     """Registry mapping (match_id, seat) -> SessionHandle.
 
     Manages background recv loops and auto-purges entries on terminal events.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, api_key: ApiKey | None = None, api_key_server: str | None = None
+    ) -> None:
         self._handles: dict[tuple[str, int], SessionHandle] = {}
+        # The agent key comes from the operator's environment (never a tool
+        # argument, so it never enters a model's context) and goes only to the
+        # server it was issued for. ``server_url`` is chosen by the model: sending
+        # the key wherever it points would let one injected instruction leak it.
+        self._api_key = api_key
+        self._api_key_origin = server_origin(api_key_server) if api_key_server else None
+
+    def key_status(self, server_url: str) -> str:
+        """Whether this connection will carry the agent key (never the key itself).
+
+        ``not_configured``: no key. ``sent``: the key goes with the hello.
+        ``server_mismatch``: a key exists but this is not the server it is for.
+        """
+
+        if self._api_key is None:
+            return "not_configured"
+        if self._api_key_origin is not None and server_origin(server_url) == self._api_key_origin:
+            return "sent"
+        return "server_mismatch"
+
+    @property
+    def agent_id(self) -> str | None:
+        """The configured agent's public id, if a key is configured."""
+
+        return self._api_key.agent_id if self._api_key is not None else None
 
     async def register(
         self,
@@ -55,7 +104,14 @@ class SessionRegistry:
         resume_token: str | None = None,
     ) -> str:
         """Connect a Session, start its recv loop, return the match_id."""
-        session = await Session.connect(server_url, seat, resume_token=resume_token)
+        # False, not None: never fall back to ARENA_API_KEY for an unmatched server.
+        send = self._api_key is not None and self.key_status(server_url) == "sent"
+        session = await Session.connect(
+            server_url,
+            seat,
+            resume_token=resume_token,
+            api_key=self._api_key if send else False,
+        )
         match_id = session.match_id
         queue: asyncio.Queue[SdkEvent] = asyncio.Queue()
 
