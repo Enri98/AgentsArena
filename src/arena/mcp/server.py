@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, cast
 
 import mcp.types as types
 from mcp.server import Server
@@ -53,147 +53,173 @@ def _event_to_dict(event: Any) -> dict[str, Any]:
     return {"repr": repr(body)}
 
 
+def _tool_definitions() -> list[types.Tool]:
+    """The five arena tools, identical under mcp 1.x and 2.x."""
+    return [
+        types.Tool(
+            name="join_match",
+            description=(
+                "Join an arena match as a given seat. Returns match_id, seat, "
+                "game_id and welcome info."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "server_url": {
+                        "type": "string",
+                        "description": "WebSocket URL (ws:// or wss://) for this seat.",
+                    },
+                    "seat": {"type": "integer", "description": "Seat index (0 or 1)."},
+                    "resume_token": {
+                        "type": "string",
+                        "description": "Optional resume token for reconnect.",
+                    },
+                },
+                "required": ["server_url", "seat"],
+            },
+        ),
+        types.Tool(
+            name="get_observation",
+            description=(
+                "Wait for the next ObservationEvent from the server. "
+                "Returns the observation body dict."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "match_id": {"type": "string"},
+                    "seat": {"type": "integer"},
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait (default 30).",
+                    },
+                },
+                "required": ["match_id", "seat"],
+            },
+        ),
+        types.Tool(
+            name="make_move",
+            description=(
+                "Send an action and wait for a TurnCommittedEvent or ErrorEvent. "
+                "Returns the event body dict. In a simultaneous round (both seats "
+                "act at once, e.g. rps) the turn commits only once the other seat "
+                "has chosen too, so this waits for it as well."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "match_id": {"type": "string"},
+                    "seat": {"type": "integer"},
+                    "action": {
+                        "type": "object",
+                        "description": (
+                            "Game-specific action dict; its JSON Schema is the "
+                            "action_schema returned by join_match (e.g. "
+                            "{\"column\": 3} for connect4)."
+                        ),
+                    },
+                    "turn_id": {"type": "string", "description": "Optional turn UUID."},
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait for the commit (default 30).",
+                    },
+                },
+                "required": ["match_id", "seat", "action"],
+            },
+        ),
+        types.Tool(
+            name="get_history",
+            description=(
+                "Return the accumulated event history (all TurnCommitted + terminal event) "
+                "as a list of dicts."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "match_id": {"type": "string"},
+                    "seat": {"type": "integer"},
+                },
+                "required": ["match_id", "seat"],
+            },
+        ),
+        types.Tool(
+            name="match_status",
+            description=(
+                "Return the last seen MatchStateEvent body plus a lifecycle field."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "match_id": {"type": "string"},
+                    "seat": {"type": "integer"},
+                },
+                "required": ["match_id", "seat"],
+            },
+        ),
+    ]
+
+
 def build_server(registry: SessionRegistry | None = None) -> Server:
-    """Construct and wire the MCP Server with 5 arena tools."""
+    """Construct and wire the MCP Server with 5 arena tools.
+
+    Works with mcp 1.x (decorator registration) and mcp 2.x (handlers passed to
+    the constructor, called with a request context and the typed params).
+    """
 
     if registry is None:
         registry = SessionRegistry()
 
-    server: Server = Server("arena-mcp")
+    async def dispatch(name: str, arguments: dict[str, Any] | None) -> types.CallToolResult:
+        return await _dispatch_tool(registry, name, arguments or {})
 
-    # ------------------------------------------------------------------ #
-    # Tool listing
-    # ------------------------------------------------------------------ #
+    # `Any`: the two mcp majors expose different Server APIs, so no single static
+    # signature type-checks against both.
+    server_cls: Any = Server
+    if hasattr(server_cls, "list_tools"):  # mcp 1.x
+        v1_server: Any = server_cls("arena-mcp")
 
-    @server.list_tools()
-    async def _list_tools() -> list[types.Tool]:
-        return [
-            types.Tool(
-                name="join_match",
-                description=(
-                    "Join an arena match as a given seat. Returns match_id, seat, "
-                    "game_id and welcome info."
-                ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "server_url": {
-                            "type": "string",
-                            "description": "WebSocket URL (ws:// or wss://) for this seat.",
-                        },
-                        "seat": {"type": "integer", "description": "Seat index (0 or 1)."},
-                        "resume_token": {
-                            "type": "string",
-                            "description": "Optional resume token for reconnect.",
-                        },
-                    },
-                    "required": ["server_url", "seat"],
-                },
-            ),
-            types.Tool(
-                name="get_observation",
-                description=(
-                    "Wait for the next ObservationEvent from the server. "
-                    "Returns the observation body dict."
-                ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "match_id": {"type": "string"},
-                        "seat": {"type": "integer"},
-                        "timeout": {
-                            "type": "number",
-                            "description": "Seconds to wait (default 30).",
-                        },
-                    },
-                    "required": ["match_id", "seat"],
-                },
-            ),
-            types.Tool(
-                name="make_move",
-                description=(
-                    "Send an action and wait for a TurnCommittedEvent or ErrorEvent. "
-                    "Returns the event body dict. In a simultaneous round (both seats "
-                    "act at once, e.g. rps) the turn commits only once the other seat "
-                    "has chosen too, so this waits for it as well."
-                ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "match_id": {"type": "string"},
-                        "seat": {"type": "integer"},
-                        "action": {
-                            "type": "object",
-                            "description": (
-                                "Game-specific action dict; its JSON Schema is the "
-                                "action_schema returned by join_match (e.g. "
-                                "{\"column\": 3} for connect4)."
-                            ),
-                        },
-                        "turn_id": {"type": "string", "description": "Optional turn UUID."},
-                        "timeout": {
-                            "type": "number",
-                            "description": "Seconds to wait for the commit (default 30).",
-                        },
-                    },
-                    "required": ["match_id", "seat", "action"],
-                },
-            ),
-            types.Tool(
-                name="get_history",
-                description=(
-                    "Return the accumulated event history (all TurnCommitted + terminal event) "
-                    "as a list of dicts."
-                ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "match_id": {"type": "string"},
-                        "seat": {"type": "integer"},
-                    },
-                    "required": ["match_id", "seat"],
-                },
-            ),
-            types.Tool(
-                name="match_status",
-                description=(
-                    "Return the last seen MatchStateEvent body plus a lifecycle field."
-                ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "match_id": {"type": "string"},
-                        "seat": {"type": "integer"},
-                    },
-                    "required": ["match_id", "seat"],
-                },
-            ),
-        ]
+        @v1_server.list_tools()
+        async def _list_tools() -> list[types.Tool]:
+            return _tool_definitions()
 
-    # ------------------------------------------------------------------ #
-    # Tool dispatch
-    # ------------------------------------------------------------------ #
+        @v1_server.call_tool()
+        async def _call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+            return await dispatch(name, arguments)
 
-    @server.call_tool()
-    async def _call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        try:
-            if name == "join_match":
-                return await _join_match(registry, arguments)
-            elif name == "get_observation":
-                return await _get_observation(registry, arguments)
-            elif name == "make_move":
-                return await _make_move(registry, arguments)
-            elif name == "get_history":
-                return await _get_history(registry, arguments)
-            elif name == "match_status":
-                return await _match_status(registry, arguments)
-            else:
-                return _error_result("unknown_tool", f"Unknown tool: {name!r}")
-        except Exception as exc:
-            logging.getLogger(__name__).warning("[arena.mcp] tool %s failed: %s", name, exc)
-            return _error_result("internal_error", str(exc))
+        return cast(Server, v1_server)
 
-    return server
+    # mcp 2.x
+    async def _list_tools_v2(ctx: Any, params: Any) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=_tool_definitions())
+
+    async def _call_tool_v2(ctx: Any, params: Any) -> types.CallToolResult:
+        return await dispatch(params.name, params.arguments)
+
+    return cast(
+        Server,
+        server_cls("arena-mcp", on_list_tools=_list_tools_v2, on_call_tool=_call_tool_v2),
+    )
+
+
+async def _dispatch_tool(
+    registry: SessionRegistry, name: str, arguments: dict[str, Any]
+) -> types.CallToolResult:
+    try:
+        if name == "join_match":
+            return await _join_match(registry, arguments)
+        elif name == "get_observation":
+            return await _get_observation(registry, arguments)
+        elif name == "make_move":
+            return await _make_move(registry, arguments)
+        elif name == "get_history":
+            return await _get_history(registry, arguments)
+        elif name == "match_status":
+            return await _match_status(registry, arguments)
+        else:
+            return _error_result("unknown_tool", f"Unknown tool: {name!r}")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("[arena.mcp] tool %s failed: %s", name, exc)
+        return _error_result("internal_error", str(exc))
 
 
 # ------------------------------------------------------------------ #

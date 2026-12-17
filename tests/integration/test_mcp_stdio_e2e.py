@@ -49,7 +49,9 @@ def test_mcp_stdio_subprocess_drives_tictactoe(running_server: RunningServer) ->
             async with ClientSession(read_stream, write_stream) as session:
                 # Transport-level handshake
                 init_result = await session.initialize()
-                assert init_result.serverInfo.name == "arena-mcp"
+                # mcp 1.x spells it serverInfo, mcp 2.x server_info.
+                info = getattr(init_result, "server_info", None) or init_result.serverInfo
+                assert info.name == "arena-mcp"
 
                 # Sanity check that all 5 documented tools are advertised
                 listed = await session.list_tools()
