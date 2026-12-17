@@ -3,10 +3,12 @@ get_history, match_status."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
+import jsonschema
 import mcp.types as types
 from mcp.server import Server
 
@@ -23,6 +25,11 @@ from arena.sdk._events import (
 from arena.sdk.errors import SdkError
 
 _DEFAULT_OBS_TIMEOUT = 30.0
+
+
+def _is_int(value: Any) -> TypeGuard[int]:
+    """An integer, and not a bool (``True`` is an ``int`` in Python)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _text(data: Any) -> list[types.TextContent]:
@@ -159,6 +166,15 @@ def _tool_definitions() -> list[types.Tool]:
     ]
 
 
+@functools.cache
+def _tool_schemas() -> dict[str, dict[str, Any]]:
+    tools: list[Any] = list(_tool_definitions())
+    # The attribute is inputSchema on mcp 1.x and input_schema on 2.x.
+    return {
+        t.name: dict(getattr(t, "input_schema", None) or t.inputSchema) for t in tools
+    }
+
+
 def build_server(registry: SessionRegistry | None = None) -> Server:
     """Construct and wire the MCP Server with 5 arena tools.
 
@@ -204,6 +220,14 @@ def build_server(registry: SessionRegistry | None = None) -> Server:
 async def _dispatch_tool(
     registry: SessionRegistry, name: str, arguments: dict[str, Any]
 ) -> types.CallToolResult:
+    # mcp 2.x does not validate tool arguments against the advertised input
+    # schema (1.x does), so do it here for both.
+    schema = _tool_schemas().get(name)
+    if schema is not None:
+        try:
+            jsonschema.validate(arguments, schema)
+        except jsonschema.ValidationError as exc:
+            return _error_result("invalid_args", exc.message)
     try:
         if name == "join_match":
             return await _join_match(registry, arguments)
@@ -237,7 +261,7 @@ async def _join_match(
 
     if not isinstance(server_url, str) or not server_url:
         return _error_result("invalid_args", "server_url must be a non-empty string")
-    if not isinstance(seat, int):
+    if not _is_int(seat):
         return _error_result("invalid_args", "seat must be an integer")
 
     try:
@@ -271,11 +295,14 @@ async def _get_observation(
 ) -> types.CallToolResult:
     match_id = args.get("match_id")
     seat = args.get("seat")
-    timeout: float = float(args.get("timeout", _DEFAULT_OBS_TIMEOUT))
+    try:
+        timeout: float = float(args.get("timeout", _DEFAULT_OBS_TIMEOUT))
+    except (TypeError, ValueError):
+        return _error_result("invalid_args", "timeout must be a number")
 
     if not isinstance(match_id, str):
         return _error_result("invalid_args", "match_id must be a string")
-    if not isinstance(seat, int):
+    if not _is_int(seat):
         return _error_result("invalid_args", "seat must be an integer")
 
     # Try to get the handle — it may have been purged if match already finished
@@ -376,7 +403,7 @@ async def _make_move(
 
     if not isinstance(match_id, str):
         return _error_result("invalid_args", "match_id must be a string")
-    if not isinstance(seat, int):
+    if not _is_int(seat):
         return _error_result("invalid_args", "seat must be an integer")
     if not isinstance(action, dict):
         return _error_result("invalid_args", "action must be a dict")
@@ -453,7 +480,7 @@ async def _get_history(
 
     if not isinstance(match_id, str):
         return _error_result("invalid_args", "match_id must be a string")
-    if not isinstance(seat, int):
+    if not _is_int(seat):
         return _error_result("invalid_args", "seat must be an integer")
 
     # Handle may be purged after finish — we can return from a cached copy,
@@ -476,7 +503,7 @@ async def _match_status(
 
     if not isinstance(match_id, str):
         return _error_result("invalid_args", "match_id must be a string")
-    if not isinstance(seat, int):
+    if not _is_int(seat):
         return _error_result("invalid_args", "seat must be an integer")
 
     try:

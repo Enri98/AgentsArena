@@ -55,8 +55,11 @@ server = [
     "structlog>=24",
 ]
 mcp = [
-    # arena.mcp supports both the 1.x and 2.x low-level Server APIs.
-    "mcp>=1.0,<3",
+    # arena.mcp supports mcp 1.19+ and 2.x (they differ in the low-level Server
+    # API). Before 1.19 the tool decorator rejects a returned CallToolResult.
+    "mcp>=1.19,<3",
+    # Validates tool arguments against the input schemas (mcp 2.x does not).
+    "jsonschema>=4",
     # arena.mcp drives matches through the SDK.
     "websockets>=13",
 ]
@@ -65,6 +68,7 @@ dev = [
     # Pinned: a new release can turn CI red with no code change (mypy warns on
     # unused ignores). Bump them deliberately, with .pre-commit-config.yaml.
     "mypy==2.4.1",
+    "types-jsonschema",
     "pytest>=8",
     "pytest-timeout>=2.3",
     "ruff==0.17.6",
