@@ -55,7 +55,7 @@ server = [
     "structlog>=24",
 ]
 mcp = [
-    # mcp 2 removed Server.list_tools and friends; arena.mcp targets the 1.x API.
+    # arena.mcp supports both the 1.x and 2.x low-level Server APIs.
     "mcp>=1.0,<3",
     # arena.mcp drives matches through the SDK.
     "websockets>=13",
