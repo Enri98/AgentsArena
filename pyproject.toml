@@ -55,9 +55,10 @@ server = [
     "structlog>=24",
 ]
 mcp = [
-    # arena.mcp supports mcp 1.19+ and 2.x (they differ in the low-level Server
-    # API). Before 1.19 the tool decorator rejects a returned CallToolResult.
-    "mcp>=1.19,<3",
+    # arena.mcp supports mcp 1.21+ and 2.x (they differ in the low-level Server
+    # API). Before 1.19 the tool decorator rejects a returned CallToolResult, and
+    # 1.19-1.20 fail to import with pydantic 2.12+.
+    "mcp>=1.21,<3",
     # Validates tool arguments against the input schemas (mcp 2.x does not).
     "jsonschema>=4",
     # arena.mcp drives matches through the SDK.

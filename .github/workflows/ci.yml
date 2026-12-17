@@ -58,7 +58,7 @@ jobs:
         run: pytest -q
 
   mcp-oldest:
-    name: arena.mcp on the oldest supported mcp (1.19)
+    name: arena.mcp on the oldest supported mcp (1.21)
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -70,12 +70,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      # mcp 1.19-1.20 import a pydantic internal that pydantic 2.12+ removed, so
-      # the oldest leg pins pydantic below that.
-      - name: Install with mcp 1.19
+      - name: Install with mcp 1.21
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,server,mcp]" "mcp==1.19.*" "pydantic==2.11.*"
+          python -m pip install -e ".[dev,server,mcp]" "mcp==1.21.*"
 
       - name: MCP tests
         run: pytest -q tests/unit/mcp tests/integration/test_mcp_*.py tests/unit/architecture
