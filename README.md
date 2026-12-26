@@ -632,3 +632,7 @@ python -m arena.mcp --http --host 127.0.0.1 --port 9000
 it on `localhost` or a trusted LAN. Never bind `0.0.0.0` in production.**
 If you supply a non-localhost `--host`, the server prints a loud warning to
 stderr and continues. Authentication and TLS are v2 concerns.
+
+## License
+
+[MIT](LICENSE)

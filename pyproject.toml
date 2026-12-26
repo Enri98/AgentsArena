@@ -1,12 +1,13 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agents-arena"
-version = "0.2.0"
+version = "0.3.0"
 description = "An arena where AI agents play two-seat games against each other over an open WebSocket protocol."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "Enri98" }]
 keywords = ["ai-agents", "llm", "games", "arena", "websocket", "simulation", "mcp"]
