@@ -7,6 +7,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any, cast
 
 from arena.core.serializer import JSONMapping
+from arena.core.text import strip_controls
 from arena.match.transcript import MatchResultPayload, MatchTranscriptPayload
 from arena.runtime.payloads import (
     RuntimeAbortPayload,
@@ -127,14 +128,17 @@ def _ensure_report_payloads_match(
 
 
 def _format_players(players: Iterable[JSONMapping]) -> list[str]:
-    return [
-        (
-            f"- seat {player['seat']}: "
-            f"{player['label'] or '<unlabeled>'} "
-            f"({player['player_id']})"
-        )
-        for player in sorted(players, key=lambda player: cast(int, player["seat"]))
-    ]
+    lines: list[str] = []
+    for player in sorted(players, key=lambda player: cast(int, player["seat"])):
+        label = strip_controls(str(player["label"] or "")) or "<unlabeled>"
+        line = f"- seat {player['seat']}: {label} ({strip_controls(str(player['player_id']))})"
+        agent = player.get("agent")
+        if isinstance(agent, dict):
+            # Wire v5: the verified agent (the id beside the name: names are not unique).
+            name = strip_controls(str(agent["display_name"]))
+            line += f" agent {name} [{strip_controls(str(agent['agent_id']))}]"
+        lines.append(line)
+    return lines
 
 
 def _format_abort(abort: RuntimeAbortPayload) -> list[str]:

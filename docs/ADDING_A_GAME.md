@@ -354,7 +354,7 @@ The PostToolUse hook handles this automatically on Claude Code sessions. Per
   `tuple[int, ...]`, for event fields that are dumped verbatim; transcripts
   validate strictly. See `NimObjectsTaken.remaining`.
 - **`schema_version` drift.** Runtime payloads and the wire are at
-  `schema_version=4`. New games inherit this; bumping it is an explicit,
+  `schema_version=5` (the match transcript inside, `arena.match`, stays at 4). New games inherit this; bumping it is an explicit,
   separate change.
 
 ## Games with chance nodes

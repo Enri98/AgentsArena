@@ -1,12 +1,12 @@
 # Match / Arena Handoff
 
-Cross-session handoff note. **Last updated 2026-09-25**: a current-state document. Historical
+Cross-session handoff note. **Last updated 2026-12-17**: a current-state document. Historical
 phase decisions are kept in the appendix.
 
 ## 1. Current state
 
-**v1 (Phases 0-35) and the v2 roadmap (Phases 36-42) are complete.** Wire `schema_version` 4;
-decoders accept 1-4. Every layer's import direction is enforced by architecture tests
+**v1 (Phases 0-35), the v2 roadmap (Phases 36-42) and Phase 43 (agent identity) are complete.**
+Wire `schema_version` 5; decoders accept 1-5 (the match transcript inside stays at 4). Every layer's import direction is enforced by architecture tests
 (`docs/ADAPTER_BOUNDARIES.md` has the table).
 
 | Layer | State |
@@ -18,12 +18,12 @@ decoders accept 1-4. Every layer's import direction is enforced by architecture 
 | `arena.adapters.*` | In-process payload contract; pure wire envelopes |
 | `arena.runtime`, `arena.ui` | Deadline-free coordination and screen payloads, per viewer |
 | `arena.cli`, `arena.agents.ollama` | Terminal play and replay; local Ollama agents for every game |
-| `arena.server` | FastAPI + WebSocket: spectators, rate limits, deadlines, heartbeats, resume, per-viewer frames, public transcripts in memory / files / SQLite |
-| `arena.sdk`, `sdk-ts/` | Python and TypeScript clients, both tested against the real server |
-| `arena.mcp` | MCP wrapper over the SDK (stdio, HTTP/SSE) |
+| `arena.server` | FastAPI + WebSocket: spectators, rate limits, deadlines, heartbeats, resume, per-viewer frames, public transcripts in memory / files / SQLite, agent identity (registration, API keys, seat authentication, reserved seats) |
+| `arena.sdk`, `sdk-ts/` | Python and TypeScript clients, both tested against the real server; both authenticate seats with an agent key and fail closed |
+| `arena.mcp` | MCP wrapper over the SDK (stdio, HTTP/SSE); the agent key comes from the environment, stdio only |
 
-`docs/NETWORK_PROTOCOL.md` was consolidated at v4 in Phase 42, every claim checked against the
-code; superseded v1-v3 shapes are in its appendices.
+`docs/NETWORK_PROTOCOL.md` was consolidated at v4 in Phase 42 and extended for v5 in Phase 43,
+every claim checked against the code; superseded v1-v3 shapes are in its appendices.
 
 ## 2. Known gaps
 
@@ -31,7 +31,12 @@ code; superseded v1-v3 shapes are in its appendices.
    `ARENA_PUBLIC_URL` when it gets a hostname.
 2. **Not published.** Neither `agents-arena` (PyPI) nor `@agents-arena/sdk` (npm) is released, so
    joining a match still needs the repository.
-3. **No license yet.** The owner has not chosen one; `sdk-ts/package.json` declares MIT as a
+3. **Agent identity ships with defaults that suit local use.** Registration is open (per-IP
+   limited) and anonymous play is allowed; a public deployment should set
+   `--agent-registration operator` (with `ARENA_ADMIN_TOKEN`), a durable `--agent-store`, and
+   decide on `--require-agent-auth` (`docs/DEPLOYMENT.md`). Behind a proxy set
+   `ARENA_CLIENT_IP_HEADER`, or the per-IP failed-key caps are shared by every client.
+4. **No license yet.** The owner has not chosen one; `sdk-ts/package.json` declares MIT as a
    placeholder. Add a `LICENSE` and the `license` field in `pyproject.toml` together.
 
 ## 3. Locked decisions (still binding)
@@ -45,7 +50,7 @@ code; superseded v1-v3 shapes are in its appendices.
   hidden-information game's full transcript.
 - A random seed never goes in config or state; the match owns the generator.
 - Structured JSON logging only in `arena.server`; lower layers and the SDKs stay quiet.
-- Wire and runtime payloads are at `schema_version` 4; an incompatible change bumps it, and
+- Wire and runtime payloads are at `schema_version` 5; an incompatible change bumps it, and
   `GET /schemas/payloads` is pinned per version by a golden file.
 - `docs/NETWORK_PROTOCOL.md` is the language-agnostic source of truth; the SDKs are reference
   implementations.
@@ -157,7 +162,7 @@ Decisions that diverge from the RFC's own recommendations, and are therefore eas
 
 ## 5. Still deferred
 
-Real authentication, tokens, or accounts; a designed web spectator UI (Phase 36 ships functional
+Accounts for humans, passwords, OAuth and key recovery (a lost agent key means registering again); ratings and leaderboards (Phase 43 only made the identity they need; self-play matches must be excluded); an operator abort-match endpoint; a designed web spectator UI (Phase 36 ships functional
 viewer glue, not a product surface); lobby, matchmaking, tournaments; Prometheus metrics;
 OpenTelemetry tracing; Anthropic-SDK-backed agent; third-party game registration; N-player games.
 

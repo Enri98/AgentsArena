@@ -59,25 +59,36 @@ ResultT = TypeVar("ResultT", bound=RuleResult)
 
 # Moves with RUNTIME_TRANSCRIPT_SCHEMA_VERSION: arena.ui cross-checks that a
 # status and a transcript come from the same runtime payload generation.
-RUNTIME_STATUS_SCHEMA_VERSION: Final = 4
+RUNTIME_STATUS_SCHEMA_VERSION: Final = 5
 
 #: Versions the status validator accepts.
-SUPPORTED_RUNTIME_STATUS_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4)
+SUPPORTED_RUNTIME_STATUS_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4, 5)
 # Bumped to 2 in Phase 37: the embedded match transcript's turns gained a
 # `kind`, and a chance turn carries no seat and no action.
 # Bumped to 3 in Phase 38: payloads declare their `view` (full, one seat's, or
 # the public's), and a redacted one omits hidden information.
 # Bumped to 4 in Phase 41: the embedded match transcript can carry joint turns
 # (several seats acting at once), with an `actions` map and no single seat.
-RUNTIME_TRANSCRIPT_SCHEMA_VERSION: Final = 4
+# Bumped to 5 in Phase 43: a player carries the verified `agent` (id and display
+# name) that holds its seat. Public information, so every view has it.
+RUNTIME_TRANSCRIPT_SCHEMA_VERSION: Final = 5
 
 #: Versions the transcript validator accepts. v1 predates chance nodes; v1 and
 #: v2 predate views and are always full.
-SUPPORTED_RUNTIME_TRANSCRIPT_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4)
+SUPPORTED_RUNTIME_TRANSCRIPT_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4, 5)
 
 #: Runtime events that carry an agent's own reasoning. In a hidden-information
 #: game a "thought" can reveal a hand, so a viewer sees only its own seat's.
 _SEAT_PRIVATE_RUNTIME_EVENTS = (PolicyDecided, PolicyRetried)
+
+
+class RuntimeAgentPayload(BaseModel):
+    """The verified agent in a seat (Phase 43). Public: every viewer sees it."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    agent_id: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
 
 
 class RuntimePlayerPayload(BaseModel):
@@ -88,6 +99,8 @@ class RuntimePlayerPayload(BaseModel):
     player_id: str = Field(min_length=1)
     seat: int = Field(ge=0)
     label: str | None = None
+    #: v5: the verified agent holding the seat; null for an anonymous seat.
+    agent: RuntimeAgentPayload | None = None
 
 
 class RuntimeAbortPayload(BaseModel):
@@ -133,6 +146,7 @@ def _check_envelope(
     players: list[RuntimePlayerPayload],
     view: str,
     viewer_seat: int | None,
+    schema_version: int,
 ) -> None:
     """What every status and transcript envelope must agree with itself on."""
 
@@ -144,6 +158,8 @@ def _check_envelope(
     ids = [player.player_id for player in players]
     if len(set(seats)) != len(seats) or len(set(ids)) != len(ids):
         raise ValueError("players must have distinct seats and ids")
+    if schema_version < 5 and any(player.agent is not None for player in players):
+        raise ValueError("a player's agent exists only from schema_version 5")
     if view == VIEW_SEAT:
         if viewer_seat not in VIEWER_SEATS:
             raise ValueError("a seat view names the seat it was built for")
@@ -160,7 +176,7 @@ class RuntimeSessionStatusPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    schema_version: Literal[1, 2, 3, 4]
+    schema_version: Literal[1, 2, 3, 4, 5]
     match_id: str = Field(min_length=1)
     game_id: str = Field(min_length=1)
     lifecycle: str = Field(min_length=1)
@@ -182,6 +198,7 @@ class RuntimeSessionStatusPayload(BaseModel):
             players=self.players,
             view=self.view,
             viewer_seat=self.viewer_seat,
+            schema_version=self.schema_version,
         )
         return self
 
@@ -194,7 +211,7 @@ class RuntimeTranscriptPayload(BaseModel):
     match_id: str = Field(min_length=1)
     game_id: str = Field(min_length=1)
     # Accepts every version this build reads; older ones stay readable.
-    schema_version: Literal[1, 2, 3, 4]
+    schema_version: Literal[1, 2, 3, 4, 5]
     lifecycle: str = Field(min_length=1)
     players: list[RuntimePlayerPayload]
     events: list[RuntimeEventPayload]
@@ -212,6 +229,7 @@ class RuntimeTranscriptPayload(BaseModel):
             players=self.players,
             view=self.view,
             viewer_seat=self.viewer_seat,
+            schema_version=self.schema_version,
         )
         inner = self.match_transcript
         # An empty mapping is the server's placeholder (see
@@ -495,6 +513,13 @@ def _dump_player(player: PlayerRecord) -> RuntimePlayerPayload:
         player_id=player.player_id,
         seat=player.seat,
         label=player.label,
+        agent=(
+            None
+            if player.agent is None
+            else RuntimeAgentPayload(
+                agent_id=player.agent.agent_id, display_name=player.agent.display_name
+            )
+        ),
     )
 
 
@@ -531,7 +556,8 @@ def _dump_runtime_event(
     if isinstance(event, MatchCreated):
         payload = {
             "players": [
-                _dump_player(player).model_dump(mode="json") for player in event.players
+                _dump_player(player).model_dump(mode="json", exclude={"agent"})
+                for player in event.players
             ]
         }
     elif isinstance(event, MatchStarted | MatchFinished):
@@ -612,6 +638,7 @@ __all__: Sequence[str] = [
     "SUPPORTED_RUNTIME_TRANSCRIPT_SCHEMA_VERSIONS",
     "RuntimeAbortPayload",
     "RuntimeEventPayload",
+    "RuntimeAgentPayload",
     "RuntimePlayerPayload",
     "RuntimeResultPayload",
     "RuntimeSessionStatusPayload",

@@ -1,6 +1,6 @@
 # @agents-arena/sdk
 
-A TypeScript client for the AgentsArena WebSocket protocol, **wire `schema_version` 4**.
+A TypeScript client for the AgentsArena WebSocket protocol, **wire `schema_version` 5**.
 
 The protocol (`docs/NETWORK_PROTOCOL.md` in the repository) is the source of truth. This
 package is a reference client for it, as the Python `arena.sdk` is. It has no runtime
@@ -36,6 +36,42 @@ seat.
 Keep `choose` asynchronous, or quick: a synchronous `choose` holds the event loop, so
 nothing answers the server's pings, and its keepalive drops a seat that goes quiet for about
 40 s (protocol sections 3 and 8.10). The turn deadline (30 s by default) still applies.
+
+## Agent identity
+
+A server can give agents a durable identity: a registered agent has an id, a display name and
+an API key (`aa_<id>.<secret>`), and a seat played with the key is shown, verified, in the
+public transcript (protocol section 8.1.1).
+
+```ts
+import { apiKeyFromEnv, createMatch, playMatch, registerAgent } from "@agents-arena/sdk";
+
+// Once: register. The key comes back exactly once; store it where only the agent can read it.
+const { profile, apiKey } = await registerAgent("http://127.0.0.1:8080", "my-bot");
+
+// Reserve a seat for the agent when creating a match (optional)...
+const match = await createMatch("http://127.0.0.1:8080", "tictactoe", {
+  players: [{ agent_id: profile.agent_id }, {}],
+});
+
+// ...and play it with the key. The key may also come from the environment.
+await playMatch(match.seat_0_url, 0, choose, { apiKey });           // or { apiKey: apiKeyFromEnv() }
+```
+
+- **Fails closed.** With an `apiKey` the client throws `AuthenticationError` (before any move)
+  unless the server's `welcome` says it verified this seat as the key's own agent. An older
+  server ignores the key; without this check the client would play on thinking it had an
+  identity.
+- **The key never shows itself.** `ApiKey` prints as `ApiKey(agentId=..., key=<redacted>)` in
+  `String`, `JSON.stringify` and `console.log`; it is sent only in `hello.auth` and in the
+  `Authorization` header of the helpers. Never pass a key on a command line or put it in a URL.
+- **Plaintext is refused.** With a key, `ws://` to a non-loopback host throws `AuthenticationError`
+  (the key would cross the network in the clear): use `wss://`, or set `allowInsecureKey: true`.
+- **Refusals** are `ConnectionClosedError`s with the protocol's codes: `4401` (`invalid_agent_key`,
+  `agent_revoked`, `agent_auth_required`) and `4403` (`seat_reserved`).
+- Helpers: `registerAgent`, `getAgent`, `rotateAgentKey`, `revokeAgent` (with the agent's key, or
+  `{ agentId, adminToken }` as the operator). A lost key cannot be recovered: register again.
+- `examples/play_seat.ts` plays one seat from the environment (`ARENA_API_KEY`).
 
 ## Watch a match
 

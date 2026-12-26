@@ -228,7 +228,7 @@ def _hello(seat: int) -> dict[str, Any]:
         "payload": {
             "client_name": "test-client",
             "client_version": "0.1.0",
-            "supported_schema_versions": [1, 2, 3, 4],
+            "supported_schema_versions": [1, 2, 3, 4, 5],
             "auth": None,
             "requested_seat": seat,
             "resume_token": None,
@@ -284,3 +284,108 @@ def test_released_slot_is_reusable() -> None:
             assert json.loads(ws0.receive_text())["type"] == "welcome"
 
     assert limiter.connection_count(match_id=match_id) == 0
+
+
+def test_agent_registration_sliding_window() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(max_agent_registrations_per_ip_per_min=2, time_fn=clock)
+    limiter.check_agent_registration(ip="a")
+    limiter.check_agent_registration(ip="a")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.check_agent_registration(ip="a")
+    assert exc.value.scope == "agent_registrations_per_ip"
+    limiter.check_agent_registration(ip="b")  # another address has its own window
+    clock.advance(61.0)
+    limiter.check_agent_registration(ip="a")
+
+
+def test_agent_reads_sliding_window() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(max_agent_reads_per_ip_per_min=1, time_fn=clock)
+    limiter.check_agent_read(ip="a")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.check_agent_read(ip="a")
+    assert exc.value.scope == "agent_reads_per_ip"
+    clock.advance(61.0)
+    limiter.check_agent_read(ip="a")
+
+
+def test_key_attempts_are_capped_per_agent_and_per_ip() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(
+        max_agent_key_failures_per_agent_per_ip_per_min=2,
+        max_agent_key_failures_per_ip_per_min=3,
+        time_fn=clock,
+    )
+    limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+    limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+    assert exc.value.scope == "agent_key_failures"
+    # One agent's failures do not lock the address out of another agent...
+    limiter.reserve_agent_key_attempt(ip="a", agent_id="y")
+    # ...until the looser per-IP cap is reached.
+    with pytest.raises(RateLimitExceeded):
+        limiter.reserve_agent_key_attempt(ip="a", agent_id="z")
+    # Another address is untouched.
+    limiter.reserve_agent_key_attempt(ip="b", agent_id="x")
+    clock.advance(61.0)
+    limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+
+
+def test_a_refunded_attempt_frees_its_slot() -> None:
+    limiter = RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=1)
+    for _ in range(20):
+        limiter.refund(limiter.reserve_agent_key_attempt(ip="a", agent_id="x"))
+    held = limiter.reserve_agent_key_attempt(ip="a", agent_id="x")  # a failure: kept
+    with pytest.raises(RateLimitExceeded):
+        limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+    limiter.refund(held)  # refunding twice is harmless
+    limiter.refund(held)
+    limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+
+
+def test_reservations_hold_under_concurrent_threads() -> None:
+    import threading
+
+    limiter = RateLimiter(max_agent_key_failures_per_agent_per_ip_per_min=10)
+    outcomes: list[bool] = []
+    barrier = threading.Barrier(40)
+
+    def attempt() -> None:
+        barrier.wait()
+        try:
+            limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+            outcomes.append(True)
+        except RateLimitExceeded:
+            outcomes.append(False)
+
+    threads = [threading.Thread(target=attempt) for _ in range(40)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert outcomes.count(True) == 10
+
+
+def test_admin_failures_have_their_own_cap() -> None:
+    clock = _Clock()
+    limiter = RateLimiter(max_agent_admin_failures_per_ip_per_min=2, time_fn=clock)
+    limiter.reserve_agent_admin_failure(ip="a")
+    limiter.reserve_agent_admin_failure(ip="a")
+    with pytest.raises(RateLimitExceeded) as exc:
+        limiter.reserve_agent_admin_failure(ip="a")
+    assert exc.value.scope == "agent_admin_failures_per_ip"
+    # Key attempts are a separate budget.
+    limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+    clock.advance(61.0)
+    limiter.reserve_agent_admin_failure(ip="a")
+
+
+def test_the_unlimited_limiter_covers_the_agent_caps() -> None:
+    limiter = RateLimiter.unlimited()
+    for _ in range(1000):
+        limiter.check_agent_registration(ip="a")
+        limiter.check_agent_read(ip="a")
+        limiter.reserve_agent_key_attempt(ip="a", agent_id="x")
+        limiter.reserve_agent_admin_failure(ip="a")

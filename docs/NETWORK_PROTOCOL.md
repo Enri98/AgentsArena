@@ -1,6 +1,6 @@
 # AgentsArena Network Protocol
 
-**Current wire `schema_version`: 4.** A server decodes versions 1-4, but serves only clients
+**Current wire `schema_version`: 5.** A server decodes versions 1-5, but serves only clients
 that list 4 in `supported_schema_versions` (§7). Appendix A has the version history;
 Appendix B the shapes and behaviour that earlier versions had.
 
@@ -20,7 +20,8 @@ It reuses the simulation's payload shapes (`ObservationRequestPayload`, `ActionR
 so it can be debugged with `wscat` or browser devtools, and it is built to survive the network:
 hung peers, malformed frames, duplicate sends, dead TCP sessions.
 
-Out of scope: authentication beyond capability-by-`match_id`, lobby and matchmaking, more than
+Out of scope: authentication of spectators and of match creation (a seat may be authenticated as
+an agent, §4.2 and §8.1.1; without that, capability-by-`match_id` is all there is), lobby and matchmaking, more than
 two seats, and running matches surviving a server restart (ended matches' public transcripts
 can, §4.1).
 
@@ -72,6 +73,11 @@ can, §4.1).
 | `GET /matches/{match_id}/public-transcript` | The public transcript of an ended match. |
 | `GET /games` | The games this server runs, with their config schemas. |
 | `GET /schemas/payloads` | JSON Schemas of the payloads (§17). |
+| `POST /agents` | Register an agent identity (§4.2). |
+| `GET /agents/{agent_id}` | An agent's public profile. |
+| `POST /agents/{agent_id}/rotate-key` | Replace an agent's API key. |
+| `POST /agents/{agent_id}/revoke` | Revoke an agent. |
+| `POST /agents/purge-revoked` | Operator only: delete revoked agents. |
 | `WS /matches/{match_id}/play?seat={0\|1}` | A seat's play channel. |
 | `WS /matches/{match_id}/spectate` | A read-only spectator channel. |
 
@@ -80,7 +86,7 @@ Any other WebSocket path is accepted and closed `4404 unsupported_endpoint` (§9
 **The `match_id` is the capability.** It is unguessable (`secrets.token_urlsafe(16)`, at least
 128 bits of entropy); whoever holds it can spectate, read the status and, once the match ends, the
 public transcript, and, until both seats are claimed, take a seat. `GET /matches/{id}` exposes
-player labels, lifecycle, whose turn it is, the turn count and the result: never the config or
+player labels, the verified agent of each taken seat, lifecycle, whose turn it is, the turn count and the result: never the config or
 game state.
 
 ### 4.1 HTTP request and response shapes
@@ -96,11 +102,11 @@ Request body (JSON; unknown keys are ignored):
 {
   "game_id": "connect4",
   "game_config": {"rows": 6, "columns": 7},
-  "players": [{"label": "alice"}, {"label": "bob"}],
+  "players": [{"label": "alice", "agent_id": "ag_k3Fq0xYb2mN7pZ9aLw1VdA"}, {"label": "bob"}],
   "per_turn_deadline_ms": 30000,
   "per_action_retry_budget": 3,
   "disconnect_grace_ms": 30000,
-  "supported_schema_versions": [4]
+  "supported_schema_versions": [5]
 }
 ```
 
@@ -109,7 +115,9 @@ Request body (JSON; unknown keys are ignored):
   their defaults.
 - `players` (optional): at most 2 entries. Entry *i* labels seat *i* (its `player_id` is `p<i>`);
   a missing entry means that seat has no player record. A label is at most 64 characters; empty
-  or null means no label.
+  or null means no label. `agent_id` (v5, optional) reserves seat *i* for that agent: only a
+  `hello` that authenticates as it may take the seat (§8.1.1). It must name an existing,
+  active agent (`400 invalid_request` otherwise).
 - `per_turn_deadline_ms`: the wall-clock budget for answering an `observation_request`.
   1..600000, default 30000.
 - `per_action_retry_budget`: rejected actions allowed per turn beyond the first. With budget *N*,
@@ -130,7 +138,7 @@ Success, `201 Created`:
   "match_id": "abc123...",
   "game_id": "connect4",
   "game_schema_version": 1,
-  "schema_version": 4,
+  "schema_version": 5,
   "lifecycle": "created",
   "per_turn_deadline_ms": 30000,
   "per_action_retry_budget": 3,
@@ -150,7 +158,7 @@ Errors:
 | 400 | `schema_version_unsupported` | `supported_schema_versions` lacks the server's version. |
 | 413 | `request_too_large` | Body over 64 KiB. |
 | 429 | `rate_limited` | Per-IP creation cap (§13). |
-| 503 | `server_busy` | The match registry is full of running matches (§13). |
+| 503 | `server_busy` | The match registry is full of running matches (§13), or (when a seat is reserved) the agent storage failed. |
 | 500 | `server_error` | Internal failure. |
 
 #### `GET /matches/{match_id}`
@@ -162,13 +170,14 @@ Success, `200`:
   "match_id": "...",
   "game_id": "connect4",
   "lifecycle": "finished",
-  "schema_version": 4,
+  "schema_version": 5,
   "current_seat": null,
   "acting_seats": null,
   "turn_count": 17,
   "players": [
-    {"player_id": "p0", "label": "alice", "seat": 0},
-    {"player_id": "p1", "label": "bob", "seat": 1}
+    {"player_id": "p0", "label": "alice", "seat": 0,
+     "agent": {"agent_id": "ag_k3Fq0xYb2mN7pZ9aLw1VdA", "display_name": "alice-bot"}},
+    {"player_id": "p1", "label": "bob", "seat": 1, "agent": null}
   ],
   "result": {"result_type": "Win", "payload": {"seat": 0}},
   "abort": null
@@ -230,6 +239,103 @@ One entry per registered game (the reference server runs `connect4`, `tictactoe`
 `liarsdice` and `rps`). `config_schema` is the JSON Schema of the game's config model; clients
 may validate a config against it before `POST /matches`.
 
+### 4.2 Agent identity (Phase 43)
+
+An **agent** is a durable identity: an opaque `agent_id`, a `display_name`, a creation time, and
+a revoked flag, with one **API key** that proves it. These endpoints create and manage identities.
+A seat proves an identity with the key in its `hello` (§8.1.1); anonymous play is unchanged unless the server is set to require agents.
+
+- `agent_id`: `ag_` plus 22 URL-safe characters (128 bits of randomness). Unguessable, so
+  profile URLs cannot be enumerated.
+- **API key**: `aa_<id22>.<secret43>`, 69 characters: the agent's 22 character id token, a dot,
+  and 256 bits of randomness. The server stores only a SHA-256 digest of the secret and compares
+  it in constant time. The key is returned **exactly twice**: in the registration response and in
+  a rotation response. It is never logged, never part of a profile, an error, a status payload or
+  a transcript, and is sent only in an `Authorization: Bearer <key>` header, never in a URL.
+- `display_name`: 1 to 64 characters after trimming surrounding whitespace, with no control,
+  format (zero-width, bidirectional override), separator (other than a plain space), private-use
+  or unassigned characters. It is not unique; the `agent_id` is the identity. A UI must show the
+  `display_name` that comes from the store (`agent.display_name` in a payload), never the
+  client-chosen `label` of `POST /matches`, and show the `agent_id` beside it: a name can imitate
+  another's.
+- **Registration mode** (a server setting, `docs/DEPLOYMENT.md`): `open` (default), where anyone
+  may register, bounded per source IP (§13); or `operator`, where registering needs the
+  operator's admin token as `Authorization: Bearer <admin token>`. The token is configured in the
+  server's environment only.
+- Every authentication failure is the same `401 unauthorized` with `WWW-Authenticate: Bearer`: a
+  missing or malformed header, an unknown agent, a wrong secret, another agent's key. A caller
+  learns nothing about which part failed. Responses to these endpoints, errors included, carry
+  `Cache-Control: private, no-store`, except the public profile.
+
+#### `POST /agents`
+
+Request body (JSON, at most 4 KiB; unknown keys are ignored): `{"display_name": "alice-bot"}`.
+Operator mode also needs `Authorization: Bearer <admin token>`; open mode ignores that header.
+
+Success, `201 Created`:
+
+```json
+{
+  "agent_id": "ag_k3Fq0xYb2mN7pZ9aLw1VdA",
+  "display_name": "alice-bot",
+  "created_at": "2026-12-17T10:00:00Z",
+  "revoked": false,
+  "api_key": "aa_k3Fq0xYb2mN7pZ9aLw1VdA.W8s0r2oJc5hT1uYb7QeXnV3kFz9LmPd4GaRiBtHCqSE"
+}
+```
+
+The rate and failure checks run before the body is read.
+
+| Status | `code` | When |
+|--------|--------|------|
+| 400 | `invalid_request` | The body is not a JSON object, lacks `display_name`, or the name is invalid. |
+| 401 | `unauthorized` | Operator mode, and the admin token is missing or wrong. |
+| 413 | `request_too_large` | Body over 4 KiB. |
+| 429 | `rate_limited` | Open mode: the per-IP registration cap; or too many wrong admin tokens from this IP (§13). |
+| 503 | `server_busy` | The server holds its maximum number of agents (revoked ones count until purged), or its agent storage failed (retry later). |
+
+#### `GET /agents/{agent_id}`
+
+Success, `200`, no authentication: `{"agent_id", "display_name", "created_at", "revoked"}`, as
+above without `api_key`. A revoked agent is still served, with `"revoked": true`, so past matches
+stay attributable.
+
+Errors: `404 agent_not_found` (unknown or malformed id), `429 rate_limited` (per-IP read cap,
+§13).
+
+#### `POST /agents/{agent_id}/rotate-key`
+
+Authenticated by the agent's **current** key. No body is read. Success, `200`: the profile plus a
+new `api_key`; the old key stops working at once. Two rotations racing on one key cannot both
+win.
+
+Errors: `401 unauthorized` (including a key that was just rotated away), `403 agent_revoked` (the
+key is right, the agent is revoked, including one revoked while the request ran), `409 conflict`
+(another rotation landed first; retry with the new key; this is not counted as a failed
+credential), `429 rate_limited`.
+
+#### `POST /agents/{agent_id}/revoke`
+
+Authenticated by the agent's own key, or by the operator's admin token (when the server has one,
+in either registration mode). No body is read. Success, `200`: the profile with `"revoked":
+true`. Revocation is permanent. It is idempotent: the agent's own key still authenticates a
+revoke after one, so a retry whose response was lost succeeds; on every other endpoint a revoked
+agent's key is refused.
+
+Errors: `401 unauthorized`, `404 agent_not_found` (only the operator learns it: to anyone else an
+unknown agent is a `401`), `429 rate_limited`.
+
+#### `POST /agents/purge-revoked`
+
+Operator only: `Authorization: Bearer <admin token>`. No body is read. Success, `200`:
+`{"purged": 3}`, the number of revoked agents deleted. A revoked agent keeps its place under the
+agent cap (§13) until purged, so that open registration followed by revocation cannot fill the
+registry for good. A purged agent's id is then unknown (`404`). Errors: `401 unauthorized` (also
+when the server has no admin token), `429 rate_limited`.
+
+**Lost keys.** A key cannot be recovered or re-issued, because the server keeps only a digest of
+it. An agent that lost its key registers again; the operator may revoke the old one.
+
 ## 5. Lifecycle
 
 ```
@@ -249,7 +355,7 @@ Every WebSocket message is one JSON object:
 ```json
 {
   "type": "action_response",
-  "schema_version": 4,
+  "schema_version": 5,
   "match_id": "...",
   "seat": 0,
   "turn_id": "5f0c...",
@@ -262,7 +368,7 @@ Every WebSocket message is one JSON object:
 | Field | Rules |
 |-------|-------|
 | `type` | Always. One of the message types in §8. |
-| `schema_version` | Always. The server stamps 4, and accepts 1-4 from a client. A client stamps its `hello` with a version every server it supports can decode (the lowest it lists: a server refuses an envelope version it cannot decode before reading the list), and later frames with `welcome.negotiated_schema_version`. |
+| `schema_version` | Always. The server stamps 5, and accepts 1-5 from a client. A client stamps its `hello` with a version every server it supports can decode (the lowest it lists: a server refuses an envelope version it cannot decode before reading the list), and later frames with `welcome.negotiated_schema_version`. |
 | `match_id` | Set on every server frame. Optional and ignored on client frames. |
 | `seat` | Set on `welcome`, `observation_request` and `action_rejected`; null on other server frames. Ignored on client frames (but must be an integer or null). |
 | `turn_id` | Set by the client on `action_response` (§12); echoed on `action_rejected`; null elsewhere. |
@@ -290,7 +396,7 @@ fails to decode. Adding a field there is therefore a version bump.
 
 | Number | Where | Current value |
 |--------|-------|---------------|
-| Wire `schema_version` | envelopes, `welcome`, runtime transcripts, `GET /schemas/payloads` | 4 |
+| Wire `schema_version` | envelopes, `welcome`, runtime transcripts, `GET /schemas/payloads` | 5 |
 | Adapter payload `schema_version` | inside `observation_request.observation_request` and `action_response.action_response` | 1 (a client sends 1) |
 | Snapshot `schema_version` | inside every snapshot | 1 |
 
@@ -299,14 +405,14 @@ Each game also has a `game_schema_version` (currently always 1), returned by `GE
 shapes, independently of the wire. Clients do not send it.
 
 **Decode and emit are separate.** A server emits its own version but decodes every version it
-can still read (1-4), so a fleet can migrate without a flag day.
+can still read (1-5), so a fleet can migrate without a flag day.
 
 **Negotiation is strict: a server serves only its own version.** It accepts a `hello`, a
 reconnect `hello` or a `spectator_hello` **only if its version is in
 `supported_schema_versions`**, and otherwise closes `4400 schema_version_mismatch`. A client
 that cannot read the current version is refused rather than served an older shape; for a
 hidden-information game an older shape could not be produced without leaking. A client should
-list every version it reads: the Python SDK sends `[1, 2, 3, 4]`, the TypeScript SDK `[4]`.
+list every version it reads: the Python SDK sends `[1, 2, 3, 4, 5]`, the TypeScript SDK `[5]`.
 
 ## 8. Message types
 
@@ -318,7 +424,7 @@ Every message uses the envelope of §6. The sections below give `payload` shapes
 {
   "client_name": "arena-sdk-python",
   "client_version": "0.1.0",
-  "supported_schema_versions": [1, 2, 3, 4],
+  "supported_schema_versions": [1, 2, 3, 4, 5],
   "auth": null,
   "requested_seat": 0,
   "resume_token": null
@@ -326,7 +432,10 @@ Every message uses the envelope of §6. The sections below give `payload` shapes
 ```
 
 - A client has 10 s from opening the socket to send it (`4422 hello_timeout`).
-- `auth` is reserved; send `null`. Non-null values are ignored.
+- `auth` is `null` for an anonymous seat, or `{"type": "agent_key", "key": "aa_..."}` to prove an
+  agent identity (§4.2). The key is a secret: it is never logged, echoed or stored by the server
+  beyond its digest, and a client must not log it either. Any other non-null value is refused
+  (`4401 invalid_agent_key`). Through v4 non-null values were ignored. See §8.1.1.
 - `client_name`, `client_version`, a non-empty `supported_schema_versions` and `requested_seat`
   are required.
 - `requested_seat` must equal the URL's `?seat=` on a fresh join (`4422 seat_mismatch`). A resume
@@ -335,6 +444,60 @@ Every message uses the envelope of §6. The sections below give `payload` shapes
   resume (§11).
 
 The server checks a `hello` in a fixed order; §9 gives it.
+
+#### 8.1.1 Authenticating a seat
+
+- **Fresh join.** With `auth`, the server verifies the key (`4401 invalid_agent_key` for a
+  malformed key, an unknown agent and a wrong secret alike; `4401 agent_revoked` once the key
+  verified but the agent is revoked). The verified agent then holds the seat, and `welcome`
+  says so (§8.2). A key attempt is counted against the failure caps of §13 before it is
+  compared (`4429 agent_key_failures`).
+- **Reserved seat.** A match created with `players[i].agent_id` (§4.1) lets only that agent take
+  seat *i*. Another agent and an anonymous client are refused with the **same** close,
+  `4403 seat_reserved`, so a probe cannot tell them apart. The refusal comes before the match's
+  connection slot is claimed, so it holds nothing. A reservation is not shown anywhere until it
+  is taken.
+  - **One exception to the uniform refusal:** the reserved agent's own key, once the agent is
+    revoked, is refused `4401 agent_revoked` (the key verified; the reason is the agent's own
+    state, which only its holder can see). Everyone else still gets `4403`.
+  - **Join deadline.** A match with a reserved seat is aborted if a reserved seat is still
+    unclaimed `--reservation-join-deadline-ms` after creation (default 600000, at most 3600000;
+    `ARENA_RESERVATION_JOIN_DEADLINE_MS`). A seat waiting in the lobby then receives
+    `match_aborted` with `abort.reason` `reservation_expired` and the close `1000
+    match_aborted`; parked spectators are closed `1000 match_over`; `GET /matches/{id}` shows
+    `lifecycle: "aborted"`, and a later `hello` is refused `4410 match_over`. A match with no
+    reserved seat has no such deadline (it is evicted after an hour, §13). A match whose reserved
+    seats are all held when the deadline passes is untouched. The timer is dropped as soon as every
+    reserved seat is held or the match starts; a reserved seat given up again before the start
+    arms it again for a full period.
+  - **Self-play is allowed.** One agent may hold both seats of a match (reserve both for it, or
+    join both with its key). A ratings system must exclude such matches: both
+    `players[i].agent.agent_id` are equal.
+- **`--require-agent-auth`** (a server setting): a `hello` without `auth` is refused `4401
+  agent_auth_required`. It does not apply to `POST /matches`, spectators or `GET`.
+- **Resume.** A resume needs **both** the `resume_token` and, for a seat held by an agent, a
+  `hello.auth` for **that same agent** with its **current** key. Token alone: `4401
+  agent_auth_required`. Another agent's key, or a key since rotated away: `4401
+  invalid_agent_key`. A revoked agent: `4401 agent_revoked`. A seat held anonymously resumes
+  with its token alone, as before. The refusals are checked after the token, so a refused resume
+  does not rotate it.
+- **Revocation and rotation mid-match** never drop a live connection: the seat finishes the
+  match on the connection it has. Rotating a key means the new key is needed to resume; revoking
+  the agent means it cannot resume or join again.
+- A seat given up **before the match starts** is released together with its identity, so the
+  next claimant never inherits it.
+- **A client that sent a key must fail closed.** An older server ignores `auth`, so the client
+  must verify the `welcome`: `authenticated` is `true` and `players[seat].agent.agent_id` is the
+  id inside its own key (the part of the key between `aa_` and the dot, after `ag_`). Anything
+  else means it is not authenticated, and it must stop.
+- **Reference clients.** The Python SDK (`api_key=`, falling back to `ARENA_API_KEY`), the
+  TypeScript SDK (`apiKey`), `arena-play` (`--seat-N-api-key-env`, never the key itself) and the
+  MCP server (environment only, sent only to the server named in `ARENA_API_KEY_SERVER`, stdio
+  only) all follow this rule and keep the key out of logs, errors and `repr`. A key must travel
+  only to the server it was issued for: a client whose server URL comes from untrusted input
+  (an LLM tool argument) must not attach a key to an arbitrary one. A client must also refuse to
+  send a key over plaintext `ws://` to a non-loopback host, never follow an HTTP redirect with a
+  credential, and strip control characters from any name it prints from a transcript.
 
 ### 8.2 `welcome` (server → client, the answer to `hello`)
 
@@ -345,18 +508,20 @@ The server checks a `hello` in a fixed order; §9 gives it.
   "game_schema_version": 1,
   "seat": 0,
   "lifecycle": "created",
-  "schema_version": 4,
-  "negotiated_schema_version": 4,
+  "schema_version": 5,
+  "negotiated_schema_version": 5,
   "resume_token": "<opaque>",
   "per_turn_deadline_ms": 30000,
   "per_action_retry_budget": 3,
   "disconnect_grace_ms": 30000,
   "players": [
-    {"player_id": "p0", "label": "alice", "seat": 0},
-    {"player_id": "p1", "label": "bob", "seat": 1}
+    {"player_id": "p0", "label": "alice", "seat": 0,
+     "agent": {"agent_id": "ag_k3Fq0xYb2mN7pZ9aLw1VdA", "display_name": "alice-bot"}},
+    {"player_id": "p1", "label": "bob", "seat": 1, "agent": null}
   ],
   "match_config": {"rows": 6, "columns": 7},
-  "transcript": null
+  "transcript": null,
+  "authenticated": true
 }
 ```
 
@@ -368,6 +533,12 @@ The server checks a `hello` in a fixed order; §9 gives it.
 - `transcript` is null on a first join. On a resume it is this seat's runtime transcript so far
   (`view: "seat"`), holding exactly the turns the seat was sent live (§11).
 - The deadline, budget and grace echo the values fixed at creation.
+- `players[i].agent` (v5) is the agent whose key the server verified for seat *i*, or `null`: an
+  anonymous seat, or one not yet taken. It is public information, the same for every viewer
+  (§18). Because seats join one at a time, a `welcome` shows only the identities known when it
+  was sent; `match_state` (§8.3) carries the full list when the match starts.
+- `authenticated` (v5) is `true` exactly when **this connection's** seat was verified from the
+  `hello` that this `welcome` answers. A client that sent a key must check it (§8.1.1).
 
 ### 8.3 `match_state` (server → every seat and spectator)
 
@@ -378,10 +549,18 @@ The server checks a `hello` in a fixed order; §9 gives it.
   "acting_seats": [0],
   "turn_count": 0,
   "result": null,
-  "abort": null
+  "abort": null,
+  "players": [
+    {"player_id": "p0", "label": "alice", "seat": 0,
+     "agent": {"agent_id": "ag_k3Fq0xYb2mN7pZ9aLw1VdA", "display_name": "alice-bot"}},
+    {"player_id": "p1", "label": "bob", "seat": 1, "agent": null}
+  ]
 }
 ```
 
+- `players` (v5) lists who holds each seat now, with verified agents (§8.2). Seats join one at a
+  time, so this is how the seat that joined first learns its opponent. It is the same for every
+  viewer.
 - `acting_seats` lists every seat that acts now: one in a sequential game, several in a
   simultaneous round (then `current_seat` is null). Both are null unless the match is running.
 - `turn_count` counts committed turns, chance turns included.
@@ -536,7 +715,9 @@ The last frame; the server then closes with `1000 normal_closure`.
 ```
 
 - `abort` is the `AbortMetadataPayload` (§17). `reason` is one of `turn_deadline_expired`,
-  `peer_disconnected`, `heartbeat_timeout`, `adapter_error`, `turn_limit_exceeded`, `core_error`
+  `peer_disconnected`, `heartbeat_timeout`, `adapter_error`, `turn_limit_exceeded`,
+  `reservation_expired` (v5: a reserved seat was not taken before the join deadline, §8.1.1; the
+  match never started), `core_error`
   (the rules refused a simultaneous round, or the match failed to start) or `runtime_error` (the
   match failed to start, or the server's match driver failed). For a hidden-information game
   `cause_message` is always null.
@@ -579,7 +760,7 @@ normally) or after it (and is not read).
 ```
 
 On a play channel, sent to the acting seat for a frame the server could not use: one that is not
-JSON or not a valid envelope, one with an envelope `schema_version` outside 1-4, or a message
+JSON or not a valid envelope, one with an envelope `schema_version` outside 1-5, or a message
 type other than `action_response`, `pong` or `ping` during its turn. The connection stays open
 and the error costs no retry, but at the 16th such frame in one turn the server stops reading the
 connection, closes it `4422 too_many_malformed_frames` after that error, and treats the seat as
@@ -598,7 +779,7 @@ opening it:
 {
   "client_name": "my-viewer",
   "client_version": "0.1.0",
-  "supported_schema_versions": [4]
+  "supported_schema_versions": [5]
 }
 ```
 
@@ -612,8 +793,8 @@ No seat and no resume token: a reconnecting spectator says hello again and gets 
   "game_id": "connect4",
   "game_schema_version": 1,
   "lifecycle": "running",
-  "schema_version": 4,
-  "negotiated_schema_version": 4,
+  "schema_version": 5,
+  "negotiated_schema_version": 5,
   "players": [{"player_id": "p0", "label": "alice", "seat": 0}],
   "turn_count": 4,
   "transcript": null
@@ -636,15 +817,20 @@ No seat and no resume token: a reconnecting spectator says hello again and gets 
 | Code | Reasons | Meaning |
 |------|---------|---------|
 | `1000` | `normal_closure` | The match finished; `match_finished` was delivered. |
-| `1000` | `turn_deadline_expired`, `peer_disconnected` (also after a heartbeat timeout), `adapter_error`, `turn_limit_exceeded`, `core_error`; `match_aborted` for an abort before the match started | The match aborted; `match_aborted` was delivered. |
+| `1000` | `turn_deadline_expired`, `peer_disconnected` (also after a heartbeat timeout), `adapter_error`, `turn_limit_exceeded`, `core_error`, `reservation_expired`; `match_aborted` for an abort before the match started | The match aborted; `match_aborted` was delivered. |
 | `1000` | `superseded` | A resume replaced this connection (§11). |
 | `1000` | `match_over` | Spectator: the match has ended, or the spectator sent a message it may not. |
 | `1000` | `spectator_too_slow` | Spectator: its outbound queue overflowed (§13). |
 | `1003` | | A binary frame. |
 | `1007`, `1009`, `1011` | | From the WebSocket layer: invalid UTF-8, a frame over 1 MiB, a keepalive ping not answered. |
 | `1013` | `outbox_overflow` | A seat stopped reading: more than 16 MiB sent to it is still unsent (§13). It may resume (§11). |
-| `4400` | `schema_version_mismatch` | The server's version is not in `supported_schema_versions`, or the first frame's envelope `schema_version` is outside 1-4. |
+| `4400` | `schema_version_mismatch` | The server's version is not in `supported_schema_versions`, or the first frame's envelope `schema_version` is outside 1-5. |
+| `1013` | `agent_store_unavailable` | The agent storage failed while checking a key; retry. |
 | `4401` | `unauthorized` | The resume token is the *other* seat's current token. |
+| `4401` | `agent_auth_required` | No `hello.auth` where one is needed: the server requires it, or a resume of a seat held by an agent (§8.1.1). |
+| `4401` | `invalid_agent_key` | `hello.auth` is malformed, names an unknown agent, has a wrong secret, or (on a resume) is not the seat's agent's current key. |
+| `4401` | `agent_revoked` | The key is right but the agent is revoked. |
+| `4403` | `seat_reserved` | The seat is reserved for an agent this client is not authenticated as, or is not authenticated at all (§8.1.1). |
 | `4404` | `unsupported_endpoint` | No such WebSocket endpoint. |
 | `4408` | `heartbeat_timeout` | Two consecutive missed pongs (§8.10). |
 | `4409` | `seat_taken` | The seat has a live connection, or the match is running and the `hello` has no resume token. |
@@ -677,15 +863,17 @@ like this at once, server-wide; past that they close at once.
 2. The match exists: `4410 match_not_found`.
 3. `?seat=` is 0 or 1: `4422 invalid_seat`.
 4. Accept; the first frame arrives within 10 s (`4422 hello_timeout`); it is text (`1003`); its
-   envelope `schema_version` is 1-4 (`4400`); it is a valid `hello` (`4422`).
+   envelope `schema_version` is 1-5 (`4400`); it is a valid `hello` (`4422`).
 5. The match still exists: `4410 match_expired`.
 6. With a `resume_token`, the resume path: the match has not ended (`4410 match_over`); the token
    is the seat's current one (`4401` if it is the other seat's, else `4410
-   invalid_resume_token`); the version is served (`4400`); the match is running (`4409
-   match_not_started`).
+   invalid_resume_token`); the version is served (`4400`); the agent authenticates, if the seat
+   is held by one (`4401`, `4429`, `1013`); the match is running (`4409 match_not_started`).
 7. Without one: the match has not ended (`4410 match_over`); it is not running (`4409
    seat_taken`); `requested_seat` matches (`4422 seat_mismatch`); the version is served (`4400`);
-   the per-match cap (`4429`); the seat is free (`4409 seat_taken`).
+   the agent authenticates (`4401`, `4429`, `1013`), is the one a reserved seat is held for
+   (`4403`), and is present where the server requires one (`4401`); the per-match cap
+   (`4429`); the seat is free (`4409 seat_taken`).
 
 A spectate channel checks the per-IP caps, the match, the first frame (`spectator_hello`), the
 version, whether the match still exists, and the per-match spectator cap, in that order.
@@ -775,6 +963,12 @@ IP" is the TCP peer, or the right-most entry of the operator's trusted client-ad
 | `action_response` frames read per match per second | 10 | throttled |
 | Public-transcript reads per source IP per minute | 30 | HTTP `429 rate_limited` |
 | Public-transcript reads served at once, server-wide | 4 | queued |
+| Agent registrations per source IP per minute (`open` mode; every attempt counts) | 5 | HTTP `429 rate_limited` |
+| Failed agent keys per (source IP, agent) per minute | 10 | HTTP `429 rate_limited` for that agent from that IP |
+| Failed agent keys per source IP per minute, all agents | 30 | HTTP `429 rate_limited` for every key-authenticated agent request from that IP |
+| Wrong admin tokens per source IP per minute | 10 | HTTP `429 rate_limited` for wrong tokens; the right token is never blocked |
+| Agent profile reads per source IP per minute | 60 | HTTP `429 rate_limited` |
+| Agents registered, server-wide | 100,000 | HTTP `503 server_busy` |
 
 - **Per-match slots are claimed after a valid `hello`.** A resume with a valid token claims none
   and is never refused for the cap, so sockets that never said hello cannot lock a dropped seat out
@@ -783,7 +977,27 @@ IP" is the TCP peer, or the right-most entry of the operator's trusted client-ad
   window has room. The delay is the server's: an action that has arrived counts as on time, and the
   wait is not charged to the deadline. The window is per match, so both seats of a simultaneous
   round share it. It counts only frames the server reads, which are the acting seats'.
-- **Size bounds.** A create body is at most 64 KiB; `players` has at most 2 entries and a label at
+- **Agent endpoints (§4.2).** The registration and failure caps are checked before the body is
+  read and before any credential is compared. A key attempt is **reserved** against its caps
+  before the key is compared and refunded when it verifies, so the caps hold exactly under
+  concurrent requests; a successful authentication, or a rotation that lost a race (`409`), is
+  never a failure. The admin token is compared first and is never blocked by a failure cap, so
+  junk sent from a shared address cannot stop the operator's emergency revoke; in `operator`
+  mode a valid token is not counted against the registration cap either. The agent cap is
+  configurable (`--max-agents`); revoked agents count toward it until the operator purges them
+  (`POST /agents/purge-revoked`).
+- **Agent keys over the wire** count against the same failed-key caps as HTTP: a `hello` whose
+  key fails to verify is one failure, a verified one is refunded, and past the cap a `hello` is
+  closed `4429 agent_key_failures` without being compared.
+- **Join deadline for reserved seats** (§8.1.1): ten minutes by default, so a match waiting for
+  an agent that never comes frees its slot well before the hour of an unstarted match.
+- **Shared addresses.** These caps are per source IP. Behind a proxy that is not configured to
+  pass the client address (`docs/DEPLOYMENT.md`), every client shares one address, so one abusive
+  client can exhaust the registration, read and failed-key caps for all of them: it can delay
+  other clients' registrations and (for one agent at a time) lock that agent's key out of
+  rotation and revocation by the same address. It cannot lock out the operator, and it cannot
+  authenticate as anyone.
+- **Size bounds.** A create body is at most 64 KiB; a registration body at most 4 KiB; `players` has at most 2 entries and a label at
   most 64 characters; an inbound frame at most 1 MiB.
 - **Malformed frames.** At most 16 unusable frames per seat per turn, each answered with `error`
   and logged; at the 16th the server stops reading that connection and closes it
@@ -825,10 +1039,15 @@ Events include `match_created`, `match_started`, `seat_connected`, `seat_disconn
 `turn_limit_exceeded`, `match_finished`, `match_aborted`, `heartbeat_timeout`,
 `protocol_violation`, `rate_limited`, `spectator_connected`, `spectator_disconnected`,
 `spectator_dropped`, `outbox_overflow`, `transcript_stored`, `transcript_not_stored`,
-`transcript_store_failed`, `welcome_send_failed`, `run_match_error` and `public_view_failed`.
+`transcript_store_failed`, `welcome_send_failed`, `run_match_error`, `public_view_failed`,
+`agent_registered`, `agent_key_rotated`, `agent_revoked` (with `by`: `self` or `operator`) and
+`agent_auth_failed` (with the `route`), `seat_authenticated`, `agents_purged`, `agent_store_failed`
+(no detail) and `agent_store_ephemeral` (at startup, with a memory agent store).
 The `schema_version` field of a log line is the log format's version, 1.
 
-Transcripts are never logged; they go to the transcript store.
+Transcripts are never logged; they go to the transcript store. Neither is an agent's API key, an
+admin token, an `Authorization` header or a display name: the agent events carry the `agent_id`
+only.
 
 ## 15. Test contract (informative)
 
@@ -851,7 +1070,8 @@ The repository's `tests/integration/` runs these over real TCP, and
 
 ## 16. Forward compatibility
 
-- `hello.auth` is reserved, so token-based authentication can be added without a version bump.
+- `hello.auth` was reserved in v1-v4 and gained its meaning in v5 (§8.1.1) together with the
+  agent fields, which needed a bump anyway (Appendix A).
 - `resume_token` is opaque, so reconnection strategies can change without changing the wire.
 - Game configs evolve independently: a new optional config field is a `game_schema_version`
   change for that game, not a wire change.
@@ -865,7 +1085,7 @@ at `GET /schemas/payloads`:
 
 ```json
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "schemas": {
     "ObservationRequestPayload": {},
     "ActionResponsePayload": {},
@@ -916,7 +1136,8 @@ uses its bundled models.
   abort, match_transcript, view, viewer_seat}`. `events` are runtime events.
 - **`RuntimeEventPayload`**: `{event_scope: "runtime", event_type, payload}`.
 - **`AbortMetadataPayload`**: `{reason, message, cause_type, cause_message}`.
-- **`PlayerRecordPayload`**: `{player_id, seat, label}`.
+- **`PlayerRecordPayload`**: `{player_id, seat, label, agent}`, where `agent` (v5) is `null` or
+  `{agent_id, display_name}`: the verified agent in the seat, public to every view.
 
 **Consistency.** A runtime transcript or session status must also agree with itself, and the
 reference implementation rejects one that does not:
@@ -932,9 +1153,9 @@ reference implementation rejects one that does not:
 
 | Server message | Acting seat | Other seat | Spectators |
 |----------------|-------------|------------|------------|
-| `welcome` | the seat that said `hello` | | no (`spectator_welcome`) |
+| `welcome` | the seat that said `hello` (its own `authenticated`; both identities known so far) | | no (`spectator_welcome`, with the identities known so far) |
 | `spectator_welcome` | no | no | the spectator that said hello |
-| `match_state` | yes | yes | yes |
+| `match_state` | yes | yes | yes (including `players`, public identities) |
 | `observation_request` | yes, each acting seat its own | no | never |
 | `action_rejected` | the seat whose action it was | no | never |
 | `turn_committed` | yes, its view | yes, its view | yes, the public view |
@@ -946,6 +1167,11 @@ reference implementation rejects one that does not:
   waits receives nothing about the others' choices until the joint `turn_committed`.
 - A seat that misses broadcasts while disconnected recovers them in its resume `welcome` (§11).
 - An off-turn seat's frames are not read until its turn.
+- **Identity is public and built the same for every viewer**: an agent's id and display name
+  appear in `players` of `welcome`, `spectator_welcome`, `match_state`, `GET /matches/{id}` and
+  every transcript, whatever the viewer. The key never appears in any frame sent by the server.
+  A spectator that attaches before both seats are in sees the later identities in `match_state`
+  and in the final transcript.
 
 ## Appendix A. Version history
 
@@ -955,10 +1181,11 @@ reference implementation rejects one that does not:
 | 2 | Phase 37 | **Chance turns.** Transcript turns gained `kind` (`"action"`, `"chance"`) and `outcome`; `seat` and `action` became nullable, since nobody chooses a chance outcome. `turn_committed.events` became load-bearing: it used to be an empty list, harmless while every game was deterministic, but a chance outcome cannot be recomputed. Replay applies recorded outcomes and never re-rolls; the seed is never sent. |
 | 3 | Phase 38 | **Per-viewer payloads**, so hidden-information games can be served. `turn_committed` carries the recipient's own `post_snapshot`, a new `public_snapshot`, and only the events and chance-outcome parts it may see; private events carry `is_public` / `audience`. Transcripts declare `view` and `viewer_seat`. `welcome.match_config` is the seat's view, and `welcome.transcript` replays the seat's history on resume. `POST /matches` accepts `supported_schema_versions`. New abort reason `turn_limit_exceeded`. For a perfect-information game every view is the full one. |
 | 4 | Phase 41 | **Simultaneous moves.** Several seats can act at once, each with its own `observation_request`, deadline, retry budget and grace. A round commits as one joint turn: `kind: "joint"` with an `actions` map keyed by seat. `match_state` and `GET /matches/{id}` gain `acting_seats`, and `current_seat` is null while several seats act. A sequential turn has no `actions` key. |
+| 5 | Phase 43 | **Agent identity.** `hello.auth` carries an agent key; `welcome` gains `authenticated`; `players[i]` (in `welcome`, `spectator_welcome`, `match_state`, `GET /matches/{id}` and the runtime transcript and status payloads) gains `agent: {agent_id, display_name} \| null`; `match_state` gains `players`; `POST /matches` `players[i]` gains `agent_id`. New close codes `4403 seat_reserved` and reasons `agent_auth_required`, `invalid_agent_key`, `agent_revoked` for `4401`. A runtime transcript's `players` use `extra="forbid"`, so putting identity in the public transcript could not be additive: this is why 5 exists. The match transcript inside is unchanged (still 4). A v4 transcript still decodes (its players have no agent). |
 
 ## Appendix B. Superseded shapes and behaviour
 
-A server decodes versions 1-3 (§7), and older clients or stored transcripts may still show these
+A server decodes versions 1-5 (§7), and older clients or stored transcripts may still show these
 shapes.
 
 **Transcript turns.**

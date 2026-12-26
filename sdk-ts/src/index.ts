@@ -26,9 +26,24 @@ export {
 } from "./seat.ts";
 export { type SpectateOptions, type SpectatorEvent, spectate } from "./spectator.ts";
 export {
+  API_KEY_ENV,
+  ApiKey,
+  AuthenticationError,
+  apiKeyFromEnv,
+  checkSeatIsAuthenticated,
+  isInsecureRemote,
+  toApiKey,
+} from "./identity.ts";
+export {
   ArenaHttpError,
   createMatch,
   type CreateMatchOptions,
   type CreatedMatch,
+  type AgentProfile,
+  type RegisteredAgent,
   fetchPublicTranscript,
+  getAgent,
+  registerAgent,
+  revokeAgent,
+  rotateAgentKey,
 } from "./http.ts";

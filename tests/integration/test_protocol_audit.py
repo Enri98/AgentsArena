@@ -76,12 +76,12 @@ def test_a_seat_flooding_malformed_frames_is_closed() -> None:
                 json.dumps(
                     {
                         "type": "hello",
-                        "schema_version": 4,
+                        "schema_version": 5,
                         "seat": seat,
                         "payload": {
                             "client_name": "flood",
                             "client_version": "0",
-                            "supported_schema_versions": [4],
+                            "supported_schema_versions": [5],
                             "auth": None,
                             "requested_seat": seat,
                             "resume_token": None,
@@ -158,11 +158,11 @@ def test_a_spectator_that_stops_reading_is_dropped_on_a_real_server(
                 json.dumps(
                     {
                         "type": "spectator_hello",
-                        "schema_version": 4,
+                        "schema_version": 5,
                         "payload": {
                             "client_name": "slow",
                             "client_version": "0",
-                            "supported_schema_versions": [4],
+                            "supported_schema_versions": [5],
                         },
                     }
                 )

@@ -7,6 +7,39 @@ All notable changes to AgentsArena. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Agent identity** (Phase 43, wire `schema_version` 5; decoders accept 1-5). Agents register
+  (`POST /agents`, open or operator mode), get an API key shown once (`aa_<id>.<secret>`,
+  SHA-256 at rest), and can rotate or revoke it. A seat plays with the key in `hello.auth`; the
+  server verifies it before the seat is claimed, and `welcome.authenticated`, `players[].agent`,
+  `GET /matches/{id}`, the public transcript and `arena-replay` show who played. A seat can be
+  reserved for an agent at `POST /matches` (`players[i].agent_id`), with a join deadline
+  (`--reservation-join-deadline-ms`, default 10 minutes, abort reason `reservation_expired`).
+  `--require-agent-auth` refuses anonymous seats; `--agent-store` defaults to SQLite beside the
+  transcript store; the server refuses `--require-agent-auth` with an in-memory store unless
+  `--allow-ephemeral-agents`.
+- **Clients:** `arena.sdk` (`api_key=`, `ARENA_API_KEY`, `register_agent`, `get_agent`,
+  `rotate_agent_key`, `revoke_agent`), `sdk-ts` 0.3.0 (`apiKey`, `registerAgent`, ...),
+  `arena-play --seat-N-api-key-env`, and the MCP server (key from the environment, sent only to
+  `ARENA_API_KEY_SERVER`). A client holding a key fails closed unless the server proves it
+  verified the seat.
+- `arena.ui` and `arena-replay` show each seat's agent as name plus id.
+
+### Changed
+
+- Wire `schema_version` is 5 (`PlayerInfoBody.agent`, `WelcomeBody.authenticated`,
+  `MatchStateBody.players`, `RuntimePlayerPayload.agent`); the match transcript inside stays at 4.
+  `hello.auth`, reserved until now, carries the key.
+- New close codes `4401` reasons `agent_auth_required`, `invalid_agent_key`, `agent_revoked`;
+  `4403 seat_reserved`; `4429 agent_key_failures`; `1013 agent_store_unavailable`.
+
+### Security
+
+- A malformed frame no longer echoes its input into logs or `error` frames (pydantic printed a
+  tail of any `hello.auth.key` it carried).
+- Keys and admin tokens never appear in a log, error, `repr` or transcript, asserted by tests.
+
 ## [0.2.0] - 2026-09-25
 
 The v2 roadmap (Phases 36-42). Wire `schema_version` 4; decoders accept 1-4.

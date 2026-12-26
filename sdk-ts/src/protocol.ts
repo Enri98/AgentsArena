@@ -1,16 +1,16 @@
 /**
- * AgentsArena wire protocol types (docs/NETWORK_PROTOCOL.md), schema_version 4.
+ * AgentsArena wire protocol types (docs/NETWORK_PROTOCOL.md), schema_version 5.
  *
  * Game-specific payloads (observations, actions, states, events) are plain
  * JSON: their shape is each game's, published as JSON Schema at `GET /games`
  * and `GET /schemas/payloads`.
  */
 
-export const WIRE_SCHEMA_VERSION = 4;
+export const WIRE_SCHEMA_VERSION = 5;
 /** Versions this client reads. The server serves only its own (section 7). */
-export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [4];
+export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [5];
 export const CLIENT_NAME = "arena-sdk-ts";
-export const CLIENT_VERSION = "0.2.0";
+export const CLIENT_VERSION = "0.3.0";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type JsonObject = { [key: string]: Json };
@@ -24,10 +24,18 @@ export interface Envelope<T extends string = string, P = unknown> {
   payload: P;
 }
 
+/** The verified agent in a seat (v5). Public information. */
+export interface AgentInfo {
+  agent_id: string;
+  display_name: string;
+}
+
 export interface PlayerInfo {
   player_id: string;
   label: string | null;
   seat: number;
+  /** v5: null for an anonymous seat; absent from a pre-v5 server. */
+  agent?: AgentInfo | null;
 }
 
 /** A runtime transcript (section 17): what `match_finished` and friends carry. */
@@ -36,7 +44,7 @@ export interface RuntimeTranscript {
   game_id: string;
   schema_version: number;
   lifecycle: "created" | "running" | "finished" | "aborted";
-  players: { player_id: string; seat: number; label: string | null }[];
+  players: { player_id: string; seat: number; label: string | null; agent?: AgentInfo | null }[];
   events: { event_scope: "runtime"; event_type: string; payload: JsonObject }[];
   abort: AbortInfo | null;
   match_transcript: MatchTranscript | null;
@@ -108,6 +116,11 @@ export interface WelcomeBody {
   players: PlayerInfo[];
   match_config: JsonObject;
   transcript: RuntimeTranscript | null;
+  /**
+   * v5: true only when the server verified this connection's `hello.auth`; then
+   * `players[seat].agent` is the verified agent. Absent from a pre-v5 server.
+   */
+  authenticated?: boolean;
 }
 
 export interface MatchStateBody {
@@ -118,6 +131,8 @@ export interface MatchStateBody {
   turn_count: number;
   result: JsonObject | null;
   abort: JsonObject | null;
+  /** v5: both seats with their agents, sent when the match starts. */
+  players?: PlayerInfo[] | null;
 }
 
 export interface ObservationRequestBody {

@@ -66,6 +66,12 @@ MATCH_MAX_AGE_S: float = 86_400.0  # running matches, presumed abandoned
 #: Created but never started (no seat pair ever joined). Cheap to create, so
 #: they must not be able to sit in the registry for a day.
 MATCH_UNSTARTED_MAX_AGE_S: float = 3600.0
+#: Phase 43: a match with a seat reserved for an agent is aborted
+#: (``reservation_expired``) if that seat is still unclaimed this long after
+#: creation. Capped at the unstarted-match age above: a longer deadline could
+#: never fire.
+RESERVATION_JOIN_DEADLINE_MS: int = 600_000
+MAX_RESERVATION_JOIN_DEADLINE_MS: int = int(MATCH_UNSTARTED_MAX_AGE_S * 1000)
 #: Hard ceiling. When full, terminal matches are shed first, then never-started
 #: ones, oldest first; a running match is never shed. If nothing can be shed,
 #: POST /matches answers 503 server_busy.

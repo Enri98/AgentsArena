@@ -34,13 +34,19 @@ from arena.sdk._events import (
     TurnCommittedEvent,
     WelcomeEvent,
 )
+from arena.sdk._identity import (
+    ApiKeyArg,
+    check_key_destination,
+    check_seat_is_authenticated,
+    resolve_api_key,
+)
 from arena.sdk.errors import HandshakeError, close_code_to_error
 
 CLIENT_NAME = "arena-sdk-python"
 CLIENT_VERSION = __version__
 # Phase 37 bumped the wire to 2 (transcripts carry chance turns), Phase 38 to 3
 # (per-seat views), Phase 41 to 4 (joint turns). The SDK reads them all.
-SUPPORTED_SCHEMA_VERSIONS = [1, 2, 3, 4]
+SUPPORTED_SCHEMA_VERSIONS = [1, 2, 3, 4, 5]
 
 #: Largest frame the SDK accepts (protocol section 3). The websockets default of
 #: 1 MiB is below what the server sends for a long match: the transcript in
@@ -63,13 +69,37 @@ class Session:
         seat: int,
         *,
         resume_token: str | None = None,
+        api_key: ApiKeyArg = None,
+        api_key_server: str | None = None,
+        allow_insecure_key: bool = False,
     ) -> "Session":
         """Open WS, perform hello/welcome handshake, return connected Session.
 
+        ``api_key`` is the agent key to authenticate the seat with
+        (``aa_<id>.<secret>``). ``None`` falls back to the ``ARENA_API_KEY``
+        environment variable, and ``False`` plays anonymously even if that is set.
+        When a key is presented the client **fails closed**: unless the ``welcome``
+        says the server verified this seat as the key's own agent, the socket is
+        closed and :class:`AuthenticationError` is raised before any move. The key
+        is sent only in ``hello.auth`` and never appears in an error or ``repr``.
+
+        **Where the key may go.** ``ARENA_API_KEY`` is picked up implicitly, so a key
+        never travels to a server you did not mean: if ``api_key_server`` (or, when
+        omitted, ``ARENA_API_KEY_SERVER``) is set, any other server is refused, and
+        plaintext ``ws://`` to a non-loopback host is refused unless
+        ``allow_insecure_key=True`` (the key would cross the network in the clear).
+        Use ``wss://`` and pin the server.
+
         Raises:
             HandshakeError: if welcome is not received or seat mismatch.
+            AuthenticationError: a key was set but the seat is not verifiably it.
             ProtocolError subclass: if the server closes with a 4xxx code.
         """
+        key = resolve_api_key(api_key)
+        if key is not None:
+            check_key_destination(
+                url, api_key_server=api_key_server, allow_insecure_key=allow_insecure_key
+            )
         try:
             ws = await _ws_connect(url, ping_interval=None, max_size=MAX_FRAME_BYTES)
         except ConnectionClosed as exc:
@@ -87,7 +117,7 @@ class Session:
                 client_name=CLIENT_NAME,
                 client_version=CLIENT_VERSION,
                 supported_schema_versions=SUPPORTED_SCHEMA_VERSIONS,
-                auth=None,
+                auth=None if key is None else {"type": "agent_key", "key": key.reveal()},
                 requested_seat=seat,
                 resume_token=resume_token,
             ),
@@ -111,6 +141,13 @@ class Session:
             raise HandshakeError(
                 f"Server assigned seat {welcome.seat}, requested {seat}"
             )
+
+        if key is not None:
+            try:
+                check_seat_is_authenticated(welcome, seat, key)
+            except Exception:
+                await ws.close()
+                raise
 
         return cls(ws, welcome)
 
@@ -186,6 +223,10 @@ class Session:
         url: str,
         seat: int,
         resume_token: str,
+        *,
+        api_key: ApiKeyArg = None,
+        api_key_server: str | None = None,
+        allow_insecure_key: bool = False,
     ) -> "Session":
         """Reconnect to a match using a resume_token from a prior session.
 
@@ -198,7 +239,14 @@ class Session:
             HandshakeError: if welcome is not received or seat mismatch.
             ProtocolError subclass: on WS close with a 4xxx code.
         """
-        return await cls.connect(url, seat, resume_token=resume_token)
+        return await cls.connect(
+            url,
+            seat,
+            resume_token=resume_token,
+            api_key=api_key,
+            api_key_server=api_key_server,
+            allow_insecure_key=allow_insecure_key,
+        )
 
     async def close(self) -> None:
         await self._ws.close()

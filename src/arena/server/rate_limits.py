@@ -12,6 +12,7 @@ creation over HTTP, returns ``429 rate_limited`` (protocol §9).
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import threading
 import time
@@ -39,7 +40,24 @@ MAX_WS_OPENS_PER_IP_PER_MIN: int = 60
 #: GET /matches/{id}/public-transcript per source IP per minute (Phase 40).
 MAX_TRANSCRIPT_READS_PER_IP_PER_MIN: int = 30
 
+#: POST /agents per source IP per minute in ``open`` registration mode (Phase 43).
+MAX_AGENT_REGISTRATIONS_PER_IP_PER_MIN: int = 5
+#: Failed agent-key attempts per (source IP, agent) per minute: the bound on
+#: guessing one agent's key. A secret has 256 bits, so this is a noise limit.
+MAX_AGENT_KEY_FAILURES_PER_AGENT_PER_IP_PER_MIN: int = 10
+#: Failed agent-key attempts per source IP per minute across all agents. Looser,
+#: so one address that fails against many agents is bounded without one agent's
+#: failures locking that address out of every other agent.
+MAX_AGENT_KEY_FAILURES_PER_IP_PER_MIN: int = 30
+#: Failed admin-token attempts per source IP per minute. Counted separately, and
+#: a valid admin token is compared first and never blocked by any failure cap, so
+#: junk from a shared address cannot lock the operator out of an emergency revoke.
+MAX_AGENT_ADMIN_FAILURES_PER_IP_PER_MIN: int = 10
+#: GET /agents/{id} per source IP per minute.
+MAX_AGENT_READS_PER_IP_PER_MIN: int = 60
+
 MATCH_CREATION_WINDOW_S: float = 60.0
+AGENT_WINDOW_S: float = 60.0
 OPEN_WINDOW_S: float = 60.0
 READ_WINDOW_S: float = 60.0
 ACTION_WINDOW_S: float = 1.0
@@ -126,6 +144,16 @@ def _prune(window: deque[float], now: float, span: float) -> None:
         window.popleft()
 
 
+class AuthTicket:
+    """One reserved agent-key attempt, to be refunded if it succeeds."""
+
+    __slots__ = ("stamp", "windows")
+
+    def __init__(self, windows: tuple[deque[float], ...], stamp: float) -> None:
+        self.windows = windows
+        self.stamp = stamp
+
+
 class RateLimiter:
     """Thread-safe counters for the protocol §13 caps.
 
@@ -143,6 +171,13 @@ class RateLimiter:
         max_spectators_per_match: int = MAX_SPECTATORS_PER_MATCH,
         max_ws_opens_per_ip_per_min: int = MAX_WS_OPENS_PER_IP_PER_MIN,
         max_transcript_reads_per_ip_per_min: int = MAX_TRANSCRIPT_READS_PER_IP_PER_MIN,
+        max_agent_registrations_per_ip_per_min: int = MAX_AGENT_REGISTRATIONS_PER_IP_PER_MIN,
+        max_agent_key_failures_per_agent_per_ip_per_min: int = (
+            MAX_AGENT_KEY_FAILURES_PER_AGENT_PER_IP_PER_MIN
+        ),
+        max_agent_key_failures_per_ip_per_min: int = MAX_AGENT_KEY_FAILURES_PER_IP_PER_MIN,
+        max_agent_admin_failures_per_ip_per_min: int = MAX_AGENT_ADMIN_FAILURES_PER_IP_PER_MIN,
+        max_agent_reads_per_ip_per_min: int = MAX_AGENT_READS_PER_IP_PER_MIN,
         time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._max_ws_per_ip = max_ws_connections_per_ip
@@ -152,6 +187,11 @@ class RateLimiter:
         self._max_spectators_per_match = max_spectators_per_match
         self._max_opens_per_ip = max_ws_opens_per_ip_per_min
         self._max_reads_per_ip = max_transcript_reads_per_ip_per_min
+        self._max_agent_registrations_per_ip = max_agent_registrations_per_ip_per_min
+        self._max_key_failures_per_agent = max_agent_key_failures_per_agent_per_ip_per_min
+        self._max_key_failures_per_ip = max_agent_key_failures_per_ip_per_min
+        self._max_admin_failures_per_ip = max_agent_admin_failures_per_ip_per_min
+        self._max_agent_reads_per_ip = max_agent_reads_per_ip_per_min
         self._now = time_fn
 
         self._lock = threading.Lock()
@@ -161,6 +201,11 @@ class RateLimiter:
         self._creations: dict[str, deque[float]] = {}
         self._opens: dict[str, deque[float]] = {}
         self._reads: dict[str, deque[float]] = {}
+        self._agent_registrations: dict[str, deque[float]] = {}
+        self._agent_key_failures_by_agent: dict[str, deque[float]] = {}
+        self._agent_key_failures_by_ip: dict[str, deque[float]] = {}
+        self._agent_admin_failures: dict[str, deque[float]] = {}
+        self._agent_reads: dict[str, deque[float]] = {}
         self._actions: dict[str, deque[float]] = {}
         self._prune_at: dict[int, tuple[int, float]] = {}
 
@@ -182,6 +227,11 @@ class RateLimiter:
             max_spectators_per_match=big,
             max_ws_opens_per_ip_per_min=big,
             max_transcript_reads_per_ip_per_min=big,
+            max_agent_registrations_per_ip_per_min=big,
+            max_agent_key_failures_per_agent_per_ip_per_min=big,
+            max_agent_key_failures_per_ip_per_min=big,
+            max_agent_admin_failures_per_ip_per_min=big,
+            max_agent_reads_per_ip_per_min=big,
         )
 
     # ── WebSocket connection caps ──────────────────────────────────────────
@@ -354,6 +404,88 @@ class RateLimiter:
                 )
             window.append(now)
 
+    def check_agent_registration(self, *, ip: str) -> None:
+        """Record and bound one ``POST /agents`` from ``ip`` (Phase 43)."""
+
+        now = self._now()
+        with self._lock:
+            window = self._window(self._agent_registrations, ip, now, AGENT_WINDOW_S)
+            if len(window) >= self._max_agent_registrations_per_ip:
+                raise RateLimitExceeded(
+                    "agent_registrations_per_ip",
+                    f"Too many agents registered from {ip} "
+                    f"(cap {self._max_agent_registrations_per_ip} per minute).",
+                )
+            window.append(now)
+
+    def check_agent_read(self, *, ip: str) -> None:
+        """Record and bound one ``GET /agents/{id}`` from ``ip`` (Phase 43)."""
+
+        now = self._now()
+        with self._lock:
+            window = self._window(self._agent_reads, ip, now, AGENT_WINDOW_S)
+            if len(window) >= self._max_agent_reads_per_ip:
+                raise RateLimitExceeded(
+                    "agent_reads_per_ip",
+                    f"Too many agent reads from {ip} (cap {self._max_agent_reads_per_ip} "
+                    "per minute).",
+                )
+            window.append(now)
+
+    def reserve_agent_key_attempt(self, *, ip: str, agent_id: str) -> "AuthTicket":
+        """Count one agent-key attempt now; :meth:`refund` it if it succeeds.
+
+        Reserving before the key is compared (and before any ``await``) keeps the
+        caps exact under concurrency: checking, then recording after the compare,
+        let a burst of 40 through a cap of 10. Raises ``RateLimitExceeded``, and
+        counts nothing, when either the (IP, agent) or the per-IP cap is full.
+        """
+
+        now = self._now()
+        with self._lock:
+            by_agent = self._window(
+                self._agent_key_failures_by_agent, f"{ip}|{agent_id}", now, AGENT_WINDOW_S
+            )
+            by_ip = self._window(self._agent_key_failures_by_ip, ip, now, AGENT_WINDOW_S)
+            if len(by_agent) >= self._max_key_failures_per_agent or (
+                len(by_ip) >= self._max_key_failures_per_ip
+            ):
+                raise RateLimitExceeded(
+                    "agent_key_failures",
+                    f"Too many failed agent keys from {ip} (cap "
+                    f"{self._max_key_failures_per_agent} per agent and "
+                    f"{self._max_key_failures_per_ip} in all, per minute).",
+                )
+            by_agent.append(now)
+            by_ip.append(now)
+            return AuthTicket((by_agent, by_ip), now)
+
+    def reserve_agent_admin_failure(self, *, ip: str) -> None:
+        """Count one failed admin-token attempt from ``ip`` (a failure by definition).
+
+        The caller has already compared the token and it did not match; this
+        bounds the noise, and answers ``RateLimitExceeded`` once the cap is full.
+        """
+
+        now = self._now()
+        with self._lock:
+            window = self._window(self._agent_admin_failures, ip, now, AGENT_WINDOW_S)
+            if len(window) >= self._max_admin_failures_per_ip:
+                raise RateLimitExceeded(
+                    "agent_admin_failures_per_ip",
+                    f"Too many failed admin tokens from {ip} "
+                    f"(cap {self._max_admin_failures_per_ip} per minute).",
+                )
+            window.append(now)
+
+    def refund(self, ticket: "AuthTicket") -> None:
+        """Give back a reserved attempt that turned out to succeed."""
+
+        with self._lock:
+            for window in ticket.windows:
+                with contextlib.suppress(ValueError):
+                    window.remove(ticket.stamp)
+
     def check_action(self, *, match_id: str) -> None:
         """Record and bound one action_response on ``match_id``."""
 
@@ -407,6 +539,11 @@ __all__: Sequence[str] = [
     "ACTION_WINDOW_S",
     "CLOSE_RATE_LIMITED",
     "MATCH_CREATION_WINDOW_S",
+    "MAX_AGENT_ADMIN_FAILURES_PER_IP_PER_MIN",
+    "MAX_AGENT_KEY_FAILURES_PER_AGENT_PER_IP_PER_MIN",
+    "MAX_AGENT_KEY_FAILURES_PER_IP_PER_MIN",
+    "MAX_AGENT_READS_PER_IP_PER_MIN",
+    "MAX_AGENT_REGISTRATIONS_PER_IP_PER_MIN",
     "MAX_ACTIONS_PER_MATCH_PER_SEC",
     "MAX_CONNECTIONS_PER_MATCH",
     "MAX_MATCH_CREATIONS_PER_IP_PER_MIN",
@@ -414,6 +551,7 @@ __all__: Sequence[str] = [
     "MAX_TRANSCRIPT_READS_PER_IP_PER_MIN",
     "MAX_WS_CONNECTIONS_PER_IP",
     "MAX_WS_OPENS_PER_IP_PER_MIN",
+    "AuthTicket",
     "RateLimitExceeded",
     "RateLimiter",
     "client_address",

@@ -93,7 +93,90 @@ def build_parser() -> argparse.ArgumentParser:
             "Env: ARENA_CLIENT_IP_HEADER."
         ),
     )
+    parser.add_argument(
+        "--agent-registration",
+        choices=("open", "operator"),
+        default=_env("ARENA_AGENT_REGISTRATION") or "open",
+        help=(
+            "Who may register an agent (POST /agents): 'open' (default; anyone, rate "
+            "limited per IP) or 'operator' (needs the admin token in the ARENA_ADMIN_TOKEN "
+            "environment variable, at least 32 characters; there is deliberately no flag "
+            "for it). Env: ARENA_AGENT_REGISTRATION."
+        ),
+    )
+    parser.add_argument(
+        "--agent-store",
+        default=_env("ARENA_AGENT_STORE"),
+        help=(
+            "Where agent identities are kept: 'memory' (lost on restart) or 'sqlite:PATH'. "
+            "Default: agents.sqlite3 beside the durable transcript store when "
+            "--transcript-store is 'sqlite:PATH' or 'file:DIR', else memory. "
+            "Env: ARENA_AGENT_STORE."
+        ),
+    )
+    parser.add_argument(
+        "--max-agents",
+        type=_positive_int,
+        default=_env("ARENA_MAX_AGENTS"),
+        help="Most agents registered (default: 100000); at the cap POST /agents answers "
+        "503. Env: ARENA_MAX_AGENTS.",
+    )
+    parser.add_argument(
+        "--require-agent-auth",
+        action="store_true",
+        default=(_env("ARENA_REQUIRE_AGENT_AUTH") or "").lower() in ("1", "true", "yes", "on"),
+        help=(
+            "Every seat must authenticate with an agent API key; anonymous seats are "
+            "refused (4401 agent_auth_required). Default: anonymous play allowed. "
+            "POST /matches and spectating stay anonymous either way. "
+            "Env: ARENA_REQUIRE_AGENT_AUTH=1."
+        ),
+    )
+    parser.add_argument(
+        "--reservation-join-deadline-ms",
+        type=_positive_int,
+        default=_env("ARENA_RESERVATION_JOIN_DEADLINE_MS"),
+        help=(
+            "How long a seat reserved for an agent (POST /matches players[i].agent_id) may "
+            "stay unclaimed before the match is aborted with reason reservation_expired "
+            "(default: 600000, ten minutes; at most 3600000). "
+            "Env: ARENA_RESERVATION_JOIN_DEADLINE_MS."
+        ),
+    )
+    parser.add_argument(
+        "--allow-ephemeral-agents",
+        action="store_true",
+        default=(_env("ARENA_ALLOW_EPHEMERAL_AGENTS") or "").lower() in ("1", "true", "yes", "on"),
+        help=(
+            "Allow --require-agent-auth with an in-memory agent store. Without this the "
+            "server refuses to start: every registered key would be lost on restart and "
+            "every agent locked out until it registers again. Env: ARENA_ALLOW_EPHEMERAL_AGENTS=1."
+        ),
+    )
     return parser
+
+
+def default_agent_store_spec(transcript_store: str) -> str:
+    """The agent store used when none is named: durable exactly when the server has a
+    data location (the transcript store's directory), because agents that vanish on
+    restart would silently invalidate every key."""
+
+    from pathlib import Path
+
+    kind, _, target = transcript_store.partition(":")
+    if kind == "sqlite" and target:
+        return f"sqlite:{Path(target).parent / 'agents.sqlite3'}"
+    if kind == "file" and target:
+        return f"sqlite:{Path(target) / 'agents.sqlite3'}"
+    return "memory"
+
+
+def build_agent_store(args: argparse.Namespace):
+    """The agent store the flags describe. Raises ``ValueError`` for a bad spec."""
+
+    from arena.server.agent_store import DEFAULT_MAX_AGENTS, open_agent_store
+
+    return open_agent_store(args.agent_store, int(args.max_agents or DEFAULT_MAX_AGENTS))
 
 
 def build_transcript_store(args: argparse.Namespace):
@@ -137,14 +220,54 @@ def main(argv: Sequence[str] | None = None) -> None:
             ("transcript_max_entries", _positive_int),
             ("transcript_max_bytes", _positive_int),
             ("transcript_max_record_bytes", _positive_int),
+            ("max_agents", _positive_int),
+            ("reservation_join_deadline_ms", _positive_int),
         ):
             value = getattr(args, name)
             if isinstance(value, str):
                 setattr(args, name, convert(value))
+        if args.reservation_join_deadline_ms is not None:
+            from arena.server.config import MAX_RESERVATION_JOIN_DEADLINE_MS
+
+            if args.reservation_join_deadline_ms > MAX_RESERVATION_JOIN_DEADLINE_MS:
+                raise ValueError(
+                    "reservation join deadline must be at most "
+                    f"{MAX_RESERVATION_JOIN_DEADLINE_MS} ms"
+                )
         if args.public_url:
             from arena.server.app import check_public_url
 
             check_public_url(args.public_url)
+        if args.agent_store is None:
+            args.agent_store = default_agent_store_spec(args.transcript_store)
+        if (
+            args.require_agent_auth
+            and args.agent_store == "memory"
+            and not args.allow_ephemeral_agents
+        ):
+            raise ValueError(
+                "--require-agent-auth with an in-memory agent store loses every key on "
+                "restart: use --agent-store sqlite:PATH (or --transcript-store sqlite:PATH, "
+                "which gives agents.sqlite3 beside it), or pass --allow-ephemeral-agents"
+            )
+        if args.agent_registration not in ("open", "operator"):
+            raise ValueError(
+                f"agent registration must be 'open' or 'operator', got {args.agent_registration!r}"
+            )
+        # The admin token is read from the environment only: a flag would sit in
+        # `ps` output and shell history. Its value is never printed or logged.
+        admin_token = _env("ARENA_ADMIN_TOKEN")
+        if admin_token is not None:
+            from arena.server.app import check_admin_token
+
+            try:
+                check_admin_token(admin_token)
+            except ValueError as exc:
+                raise ValueError(f"ARENA_ADMIN_TOKEN: {exc}") from None
+        if args.agent_registration == "operator" and admin_token is None:
+            raise ValueError(
+                "operator registration needs the ARENA_ADMIN_TOKEN environment variable"
+            )
         store = build_transcript_store(args)
     except (ValueError, argparse.ArgumentTypeError) as exc:
         parser.error(str(exc))
@@ -152,6 +275,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         # An unwritable volume (root-owned /data, say): a clear message, not a
         # traceback in a crash loop.
         parser.error(f"cannot open transcript store {args.transcript_store!r}: {exc}")
+    try:
+        agent_store = build_agent_store(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except (OSError, sqlite3.Error) as exc:
+        parser.error(f"cannot open agent store {args.agent_store!r}: {exc}")
 
     from arena.server.logging_setup import configure_logging
 
@@ -169,6 +298,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         UVICORN_WS_PING_TIMEOUT_S,
     )
 
+    if args.agent_store == "memory":
+        structlog.get_logger("arena.server").warning(
+            "agent_store_ephemeral",
+            detail="registered agents and their keys are lost on restart",
+            require_agent_auth=args.require_agent_auth,
+        )
     structlog.get_logger("arena.server").info(
         "server_config",
         transcript_store=args.transcript_store,
@@ -178,6 +313,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         transcript_max_record_bytes=store.policy.max_record_bytes,
         client_ip_header=args.client_ip_header,
         public_url=args.public_url,
+        agent_registration=args.agent_registration,
+        agent_store=args.agent_store,
+        max_agents=agent_store.max_agents,
+        admin_token_configured=admin_token is not None,
+        require_agent_auth=args.require_agent_auth,
+        reservation_join_deadline_ms=args.reservation_join_deadline_ms,
     )
 
     # The legacy websockets implementation corrupts its receive state when a
@@ -190,6 +331,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             transcript_store=store,
             client_ip_header=args.client_ip_header,
             public_url=args.public_url,
+            agent_store=agent_store,
+            agent_registration=args.agent_registration,
+            admin_token=admin_token,
+            require_agent_auth=args.require_agent_auth,
+            reservation_join_deadline_ms=args.reservation_join_deadline_ms,
         ),
         host=args.host,
         port=args.port,

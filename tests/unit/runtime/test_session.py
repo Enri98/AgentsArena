@@ -240,8 +240,8 @@ def test_status_payload_is_ui_ready_without_rendering_assumptions() -> None:
         "game_id": CONNECT4_GAME_ID,
         "lifecycle": "running",
         "players": [
-        {"player_id": "player-0", "seat": 0, "label": "Red"},
-        {"player_id": "player-1", "seat": 1, "label": "Yellow"},
+        {"player_id": "player-0", "seat": 0, "label": "Red", "agent": None},
+        {"player_id": "player-1", "seat": 1, "label": "Yellow", "agent": None},
         ],
         "current_seat": 0,
         "turn_count": 0,
@@ -276,8 +276,8 @@ def test_finished_status_payload_is_stable_and_rendering_agnostic() -> None:
         "game_id": CONNECT4_GAME_ID,
         "lifecycle": "finished",
         "players": [
-            {"player_id": "player-0", "seat": 0, "label": "Red"},
-            {"player_id": "player-1", "seat": 1, "label": "Yellow"},
+            {"player_id": "player-0", "seat": 0, "label": "Red", "agent": None},
+            {"player_id": "player-1", "seat": 1, "label": "Yellow", "agent": None},
         ],
         "current_seat": None,
         "turn_count": 7,
@@ -312,8 +312,8 @@ def test_aborted_status_payload_is_stable_without_runtime_event_list() -> None:
         "game_id": CONNECT4_GAME_ID,
         "lifecycle": "aborted",
         "players": [
-            {"player_id": "player-0", "seat": 0, "label": "Red"},
-            {"player_id": "player-1", "seat": 1, "label": "Yellow"},
+            {"player_id": "player-0", "seat": 0, "label": "Red", "agent": None},
+            {"player_id": "player-1", "seat": 1, "label": "Yellow", "agent": None},
         ],
         "current_seat": 0,
         "turn_count": 0,
@@ -377,8 +377,8 @@ def test_runtime_payload_models_encode_fixed_schema_versions() -> None:
     status_schema = RuntimeSessionStatusPayload.model_json_schema()
     transcript_schema = RuntimeTranscriptPayload.model_json_schema()
 
-    assert status_schema["properties"]["schema_version"]["enum"] == [1, 2, 3, 4]
-    assert transcript_schema["properties"]["schema_version"]["enum"] == [1, 2, 3, 4]
+    assert status_schema["properties"]["schema_version"]["enum"] == [1, 2, 3, 4, 5]
+    assert transcript_schema["properties"]["schema_version"]["enum"] == [1, 2, 3, 4, 5]
 
 
 def test_runtime_transcript_validation_rejects_missing_runtime_event_scope() -> None:

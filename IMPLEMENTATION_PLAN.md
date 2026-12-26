@@ -4483,3 +4483,397 @@ Review findings, all fixed:
 - The Python SDK now stamps the wire version on its envelopes.
 - Real stack: `python -m arena.server` served TypeScript matches of RPS, Pig and Liar's Dice
   with spectators, and a 20-round RPS match between two local qwen2.5 agents.
+
+---
+
+### Phase 43 - Agent identity — ✅ COMPLETE (2026-12-17)
+
+Status: **complete** (2026-12-17): slices 1, 2 and 3 are done; the final review is next.
+
+Objective:
+- give an agent a durable, verifiable identity, so a later phase can attach ratings and a
+  leaderboard to it
+
+Scope:
+- an agent record (`agent_id`, `display_name`, `created_at`, revoked flag) and an API key
+- registration, public profile, key rotation and revocation over HTTP
+- seat authentication over the wire, optional seat reservation for an agent, and identity in
+  `welcome`, status and public payloads
+- a server setting that requires every seat to authenticate
+- Python SDK, TypeScript SDK, CLI and MCP clients that present a key
+
+Out of scope:
+- ratings, leaderboards, match history per agent (a later phase; this phase only makes the
+  identity those need)
+- accounts for humans, passwords, OAuth, email, key recovery
+- spectator authentication (spectators stay anonymous)
+- per-agent permissions beyond "may take a seat" and "may revoke itself"
+
+Acceptance criteria:
+- registration works in both modes (`open`, `operator`), per-IP rate limited, size bounded
+- a key appears in exactly two places in the system's output: the creation response and the
+  rotation response. Never in a log line, an error, a profile, a status payload or a transcript,
+  asserted by test
+- after rotation the old key fails; after revocation every key of that agent fails
+- the agent store persists across a reopen (SQLite)
+- with the new settings at their defaults, every existing client, demo and the MCP server behave
+  exactly as before (they read wire v5; the new fields are additive)
+- with `--require-agent-auth`, an anonymous seat is refused and an authenticated one plays
+- ruff + mypy + pytest green; architecture tests unchanged and green
+
+Owner decisions (Enri, 2026-12-17):
+- **Registration is configurable, open by default.** `open`: anyone may `POST /agents`, bounded
+  by a per-IP rate limit like match creation. `operator`: registering needs an admin token that
+  the server reads from the `ARENA_ADMIN_TOKEN` environment variable. It is never a CLI argument
+  and never logged.
+- **Anonymous play stays allowed by default.** A server setting (`--require-agent-auth` /
+  `ARENA_REQUIRE_AGENT_AUTH`) makes every seat authenticate. With it off, existing clients,
+  demos and the MCP server work unchanged.
+
+#### Design
+
+**Data model.** An agent is:
+
+| Field | Public | Notes |
+|-------|--------|-------|
+| `agent_id` | yes | `ag_` + `secrets.token_urlsafe(16)` (128 bits, 22 chars). Opaque and unguessable, so profile URLs cannot be enumerated. |
+| `display_name` | yes | 1-64 characters after trimming, no control, format or separator characters (so no newline, zero-width or bidi override). Not unique: the id is the identity. |
+| `created_at` | yes | ISO 8601 UTC on the wire; stored as epoch seconds. |
+| `revoked` | yes | Boolean on the wire; stored as `revoked_at` (epoch seconds or null). A revoked agent stays visible so past matches stay attributable. |
+| key hash | never | `sha256(secret)`, hex. |
+
+**The API key.** `aa_<id22>.<secret43>`: the `agent_id`'s 22-character token, a dot, then
+`secrets.token_urlsafe(32)` (256 bits), 69 characters in all.
+
+- **Why the id is inside the key (a change from "a key such as `aa_<random>`").** The server
+  finds the record by id, then compares one hash with `hmac.compare_digest`. Without the id it
+  would need an index on the key hash and a lookup by hash, which is a data-dependent search on
+  the secret, and no record to compare against. The id is public anyway, so nothing leaks, and a
+  client has one string to configure instead of two. An unknown id is compared against a dummy
+  hash, so "no such agent" and "wrong key" take the same time and give the same `401`.
+- **Why sha256 and no KDF.** The secret has 256 bits of entropy, so there is nothing to brute
+  force; a slow KDF would only add latency to every seat's `hello`. A leaked database does not
+  yield usable keys.
+- **Shown exactly once**, in the `201` of registration and the `200` of a rotation, with
+  `Cache-Control: private, no-store` (as the public transcript has). There is no recovery: a lost key means registering again (the
+  operator can revoke the old agent).
+- **Carried only in the `Authorization: Bearer` header** over HTTP, and in `hello.auth` over
+  the wire; never in a URL, where proxies and access logs keep it.
+
+**Storage.** `arena.server.agent_store`, following the transcript-store pattern: an `AgentStore`
+protocol, `MemoryAgentStore`, `SqliteAgentStore`, and `open_agent_store("memory" | "sqlite:PATH")`,
+configured by `--agent-store` / `ARENA_AGENT_STORE` (default: SQLite next to the transcript store when a data directory is configured, else `memory`). Operations: `add`, `get`,
+`replace_key` (compare-and-swap on the old hash, so two concurrent rotations cannot both win),
+`revoke` (idempotent), `count`, `close`. A cap on agents (default 100,000, `--max-agents`) bounds
+what open registration can grow; at the cap `POST /agents` answers `503 server_busy`. The SQLite
+file is created mode 0600.
+
+- **No files backend (a decision).** The transcript store's file backend suits immutable blobs
+  written once. An agent record is small and mutable (rotation, revocation), and those updates
+  must be atomic and race-free; SQLite gives that for free, and a files backend would need its
+  own locking and fsync scheme for no benefit.
+- Memory is the default for the same reason it is for transcripts, and has the same cost:
+  agents and keys vanish on restart. `docs/DEPLOYMENT.md` says to use `sqlite:` for anything
+  that matters.
+
+**Configuration.** `create_app(agent_store=, agent_registration="open", admin_token=None)`;
+`python -m arena.server --agent-registration open|operator` (`ARENA_AGENT_REGISTRATION`),
+`--agent-store` (`ARENA_AGENT_STORE`), `--max-agents` (`ARENA_MAX_AGENTS`), and the
+`ARENA_ADMIN_TOKEN` variable (environment only). `operator` mode without a token of at least 32
+characters is a startup error that never prints the value. The app keeps only
+`sha256(admin_token)`. When the token is set in `open` mode too, it can still revoke any agent.
+
+**HTTP endpoints** (all JSON; errors use the §4.1 envelope):
+
+| Endpoint | Auth | Success | Errors |
+|----------|------|---------|--------|
+| `POST /agents` | none (`open`); `Bearer <admin token>` (`operator`) | `201` | `400 invalid_request`, `401 unauthorized`, `413 request_too_large`, `429 rate_limited`, `503 server_busy` |
+| `GET /agents/{agent_id}` | none | `200` | `404 agent_not_found`, `429 rate_limited` |
+| `POST /agents/{agent_id}/rotate-key` | `Bearer <current key>` | `200` | `401 unauthorized`, `403 agent_revoked`, `429 rate_limited` |
+| `POST /agents/{agent_id}/revoke` | `Bearer <key of that agent>` or `Bearer <admin token>` | `200` | `401 unauthorized`, `404 agent_not_found` (operator only), `429 rate_limited` |
+
+- `POST /agents` body: `{"display_name": "alice-bot"}` (at most 4 KiB; unknown keys ignored).
+  `201`: `{"agent_id", "display_name", "created_at", "revoked": false, "api_key"}`.
+- `GET /agents/{agent_id}`: `{"agent_id", "display_name", "created_at", "revoked"}`. No secret,
+  no key hash. A revoked agent is still served, with `"revoked": true`.
+- `POST .../rotate-key`: no body is read. `200`: the profile plus the new `api_key`; the old key
+  stops working at once. The swap is a compare-and-swap, so a lost race is `401`.
+- `POST .../revoke`: no body is read. `200`: the profile with `"revoked": true`. Idempotent: the
+  agent's own key still authenticates a revoke after it, so a retry whose first response was
+  lost still succeeds; every other use of a revoked agent's key is refused (`403 agent_revoked`
+  on rotation, and later at the seat). Revocation is permanent; there is no un-revoke.
+- Every authentication failure (missing header, wrong scheme, malformed key, unknown agent, wrong
+  secret, key of another agent) is the same `401 unauthorized` with `WWW-Authenticate: Bearer`,
+  so a caller learns nothing. `403 agent_revoked` is returned only after the key verified.
+- Every response of the key-bearing endpoints, errors included, carries `Cache-Control: private, no-store`.
+
+**Rate limits** (protocol §13, per source IP, injectable like the rest):
+
+| Cap | Limit | On excess |
+|-----|-------|-----------|
+| `POST /agents` in `open` mode, every attempt counts | 5 per minute | `429 rate_limited` |
+| Failed key attempts, per (IP, agent id) | 10 per minute | `429 rate_limited` (reserved before the compare, refunded on success) |
+| Failed key attempts, per IP across agents | 30 per minute | `429 rate_limited` |
+| Failed admin-token attempts, per IP | 10 per minute | `429 rate_limited`; a valid admin token always bypasses every failure cap |
+| `GET /agents/{id}` | 60 per minute | `429 rate_limited` |
+
+In `operator` mode a valid admin token is not counted against the registration cap (an operator
+onboarding a fleet is not abuse); a wrong one counts as a failed credential. The failure window
+is checked before any credential is compared, so guessing is bounded too. Every limit is checked
+before the body is read. The known cost: behind a proxy without `--client-ip-header`, all clients
+share one bucket (the same caveat as every other per-IP cap). Rotation by a valid key is not
+rate limited beyond the failure cap; it costs one row update.
+
+**Logging.** Events `agent_registered`, `agent_key_rotated`, `agent_revoked` (with `by` set to
+`self` or `operator`) and `agent_auth_failed` carry the `agent_id` where known and the route.
+Never a key, an admin token, an `Authorization` header, or a display name. Tests capture the
+server's log output, and the real-server run greps it for the key.
+
+**Wire changes and the versioning verdict (Enri, 2026-12-17): bump to `schema_version=5`.**
+
+Enri chose to put identity in the public transcript, which needs a bump (§6: `RuntimePlayerPayload`
+is `extra="forbid"`, and the stored public transcript is served byte for byte). The server emits
+5 and decodes 1-5; both SDKs and the MCP server read 5 (Python offers [1..5], TypeScript [5]). The
+match transcript inside (`arena.match`) stays at 4. The earlier "sidecar, no bump" design is dropped.
+- **`hello.auth`** (was `Any = None`, reserved) becomes `{"type": "agent_key", "key": "aa_..."}`.
+  `HelloBody.auth` is `repr=False`. A server that predates the feature ignores it (§8.1), so a
+  client that asked for identity must fail closed unless `welcome` says its own seat is verified
+  (see "Client rule" below).
+- **`welcome.players[i]`** (`PlayerInfoBody`) gains `agent: {"agent_id", "display_name"} | null`.
+  `welcome.authenticated` (new, default `false`) is the explicit marker: true only when the server
+  verified this connection's key. `match_state.players` (new, optional) carries the identities of
+  both seats at match start, because the first seat to join cannot see its opponent in its own
+  `welcome`. `GET /matches` and `GET /matches/{id}` players gain `agent`, and the spectator welcome
+  gains it (its cache key includes the identities).
+- **Runtime payloads.** `RuntimePlayerPayload.agent` is new (v5 only; a v4 payload carrying an
+  agent is rejected). The `MatchCreated` event dump excludes it. `arena.runtime` gains only the
+  additive `AgentRef` and `PlayerRecord.agent`; the SDKs stay game-agnostic.
+- **`POST /matches`** `players[i]` gains `agent_id`. A seat reserved for an agent can be taken
+  only by a `hello` that authenticates as that agent, never anonymously, even with
+  `--require-agent-auth` off. An unknown or revoked `agent_id` is `400 invalid_request`.
+- **New close codes** (additive, §9.1): `4401 unauthorized` with reasons `agent_auth_required`,
+  `invalid_agent_key`, `agent_revoked`; `4403 seat_reserved` (a wrong agent and no key get the
+  same code, so a probe learns nothing); `4429 agent_key_failures`; `1013 agent_store_unavailable`.
+- **Order of checks (§9.2).** The seat reservation and authentication run after the version check
+  and before the per-match slot is claimed: a socket that fails holds nothing. Because the
+  reservation check comes first, an anonymous client on a reserved seat gets `4403` even with
+  `--require-agent-auth` on.
+- **Resume** needs the resume token AND a `hello.auth` for the same agent that is valid now. A
+  revoked agent cannot resume; a key rotated mid-match drops nothing, but the new key is needed
+  to resume.
+- **`--require-agent-auth`**: a `hello` without a valid `auth` is closed `4401
+  agent_auth_required`. It does not affect `POST /matches` (creating is not playing; documented),
+  spectators or `GET` endpoints.
+- **Layers.** Identity lives in `arena.server`; `arena.adapters.websocket` gets only the optional
+  body fields; the architecture tests are unchanged.
+- **Client rule (slice 3, specified in §8.1.1).** A client configured with an `api_key` fails
+  closed unless `welcome.authenticated` is true AND its own seat's `agent.agent_id` equals the id
+  inside its key.
+- **Log hygiene.** `hello.auth` is never logged; a test logs every refusal path and greps for the
+  key.
+- **Clients (slice 3).** Python SDK `api_key=` with an `ARENA_API_KEY` fallback; TS SDK
+  `apiKey`; CLI `--api-key-env NAME` / `ARENA_API_KEY` (never a flag that takes the key itself);
+  the MCP server reads `ARENA_API_KEY` from its environment and no tool takes a key argument.
+
+**Security notes.**
+- Keys, admin tokens and hashes are never logged, never echoed, and kept out of `repr`.
+- Comparison is `hmac.compare_digest` on equal-length digests; unknown agents get a dummy
+  comparison.
+- Revocation is immediate for new connections; slice 2 decides what happens to a running match
+  (recommendation: it plays on, and the agent cannot resume).
+- Bearer secrets over plain HTTP are readable on the wire: deployment guidance is TLS at the
+  proxy (already §3).
+- Open registration is an abuse surface (storage growth, name squatting). It is bounded by the
+  per-IP cap and the agent cap; an operator who needs more control sets `operator` mode.
+- `display_name` is not unique and can imitate another's (homoglyphs). Identity is the id; a
+  leaderboard should show both.
+
+#### Slice 1 - Agent store, registration and profile/rotation/revocation endpoints, server config — ✅ COMPLETE (2026-12-17)
+
+- `arena.server.agent_keys` (key and id generation, parsing, hashing, verification, display-name
+  validation), `arena.server.agent_store` (protocol, memory and SQLite backends,
+  `open_agent_store`), `arena.server.routes_agents` (the four endpoints).
+- `create_app` and `python -m arena.server` settings (`--agent-registration`, `--agent-store`,
+  `--max-agents`, `ARENA_ADMIN_TOKEN`) with the `ARENA_*` variables; the three new rate limits.
+- `docs/NETWORK_PROTOCOL.md` §4, §4.1, §13, §14; `docs/DEPLOYMENT.md` settings.
+- Acceptance: both modes; rate limits; no key in logs or in any response but the two; old key dead
+  after rotation, all keys dead after revocation; SQLite survives a reopen; input validation and
+  size caps; architecture tests unchanged; a real `python -m arena.server` exercised with curl in
+  both modes.
+- **Built as designed**, with these refinements:
+  - `Cache-Control` is `private, no-store` (the helper the public transcript already uses).
+  - The rate limiter gained `check_agent_registration`, `check_agent_read`,
+    `check_agent_auth_allowed` and `record_agent_auth_failure`; the last two are separate so
+    that checking a failure window never records a failure.
+  - `python -m arena.server` has no flag for the admin token (a test asserts it); a short or
+    missing token is a usage error that never prints the value.
+- **Tests.** Unit tests for keys and display names, a store contract suite over memory and
+  SQLite (reopen, compare-and-swap under threads, capacity, file mode, no plain key bytes in the
+  database), HTTP tests for both modes (validation, size, rate limits, rotation, revocation,
+  uniform `401`, no key in any response or log line), entry-point tests for the new settings,
+  a doc test that every served route is in the protocol's endpoint table, and a real-TCP
+  integration test.
+- **Real stack.** `python -m arena.server` with a SQLite agent store, driven by curl: register,
+  profile, rotate (old key `401`), revoke (rotation then `403`), the registration cap (`429`
+  after 5), and a match created alongside. Then `--agent-registration operator` with the token in
+  the environment: `401` without or with a wrong token, `201` with it (not counted against the
+  cap), operator revocation, `404` for an unknown agent, and the failure cap locking out guessing
+  (even the right token gets `429`). The server log held neither a key, a secret, nor the admin
+  token, and the SQLite file (mode 0600) held no key secret.
+  - **Review fixes (2026-12-17, committed after the slice-1 review; a test for each).**
+    1. The SQLite file is created with `os.open(O_CREAT|O_RDWR, 0o600)` before connecting, and the
+       `-wal` and `-shm` files are 0600 too (the process umask is tightened while they appear).
+       A test checks the mode of every `agents.sqlite3*` file under umask 022 and 000.
+    2. The lockout no longer blocks the operator. A valid admin token is checked first and bypasses
+       every failure cap, so an emergency revoke works while the key buckets are full. Failures
+       are bucketed by (ip, agent_id) at 10 per minute, plus a looser 30 per minute per IP across
+       agents, and admin-token failures have their own cap of 10 per minute. The shared-IP and
+       proxy denial-of-service cost is documented (§13, DEPLOYMENT.md).
+    3. The caps reserve before the await and refund on success (`AuthTicket`), so a burst cannot
+       straddle the check (40 threads against a cap of 10 let exactly 10 through). Admin tokens
+       with fewer than 8 distinct characters are rejected at startup.
+    4. A lost rotation race is `409 conflict` (or `403 agent_revoked` if it lost to a revoke) and
+       does not count as a failed credential.
+    5. `display_name` is NFC-normalised, runs of more than 3 combining marks are refused, and an
+       interior no-break space is refused.
+    6. Revoked agents still count toward `--max-agents`; the new admin endpoint
+       `POST /agents/purge-revoked` deletes them (reservations on a purged agent then fail at
+       match creation).
+    7. A runtime `sqlite3.Error` in a route is `503 server_busy`, logged as `agent_store_failed`
+       with no detail.
+  - **Default store (Enri).** `--agent-store` defaults to SQLite (`agents.sqlite3` next to the
+    transcript store) when a transcript data directory is configured, else memory.
+  - A lost key is not recoverable (Enri): register again, and the operator revokes the old agent.
+  - Superseded above: the failure-window helpers `check_agent_auth_allowed` and
+    `record_agent_auth_failure` were replaced by `reserve_agent_key_attempt`,
+    `reserve_agent_admin_failure` and `refund`.
+
+#### Slice 2 - Seat authentication, reservation, identity in payloads, wire v5, `--require-agent-auth` — ✅ COMPLETE (2026-12-17)
+
+- `hello.auth` verified in `arena.server.routes_ws` (`_authenticate_join`, `_authenticate_resume`);
+  `PlayerSpec.agent_id`; `Match.reserved_agents` / `seat_agents` and `bind_agent`;
+  `PlayerInfoBody.agent`, `WelcomeBody.authenticated`, `MatchStateBody.players`,
+  `RuntimePlayerPayload.agent`; `GET /matches` and `spectator_welcome` identities; resume bound
+  to the agent; the close codes; `--require-agent-auth`; the v5 bump (golden
+  `payload_schemas_v5.json`, Appendix A, `docs/NETWORK_PROTOCOL.md` §4-§18, `docs/DEPLOYMENT.md`).
+- The minimal SDK version bump is done here (Python offers [1..5], TypeScript [5] and has the
+  `AgentInfo` type; the spectator example and the Liar's Dice demo send 5). The `api_key`
+  features of the clients are slice 3.
+- **Enri's decisions.** Names are not unique (show the id beside the name). Revoking an agent
+  blocks resume and new joins only; the connection already in a match finishes. An operator
+  abort-match path is deferred (not built; a candidate for a later phase).
+- **Tests.** `tests/integration/test_agent_identity_wire.py` (17: identity in welcome,
+  `match_state`, `GET`, public transcript; anonymous unchanged; spectator; uniform close codes;
+  require-auth; reservation; WS failure cap; a pre-start disconnect releases the seat without
+  leaking identity; resume by token only, by another agent, after rotation, after revocation; no
+  key in any log for every refusal path; `HelloBody` repr), payload tests, a v5 golden, and every
+  existing wire test moved to 5.
+- **Real stack.** `ARENA_REQUIRE_AGENT_AUTH=1 python -m arena.server` with a SQLite transcript
+  store: the agent store defaulted to `agents.sqlite3` next to it, all three files mode 600. Two
+  registered agents played a tic-tac-toe match with seat 0 reserved for alice. Anonymous and
+  bob's key on seat 0 got `4403 seat_reserved`; a bad key on seat 1 got `4401 invalid_agent_key`;
+  both authenticated seats finished with `match_finished`. Both welcomes had
+  `authenticated: true`; seat 1's welcome showed both agents; seat 0's first `match_state`
+  showed both; `GET /matches` and the v5 public transcript carried both identities. No key or
+  secret in any frame, HTTP response or the server log.
+- **Slice 2 review fixes (2026-12-17; a test for each).**
+  1. **Key leak (confirmed).** A malformed envelope's pydantic message echoed a truncated
+     `input_value`, which carried the tail of a `hello.auth.key`, into the log and the `error`
+     frame. `decode_envelope` now reports `loc: type` only (`safe_validation_summary`, also used
+     for the `POST /matches` 400 and for an action that fails its game's schema). A test sends
+     malformed frames carrying a key mid-turn and checks the log and every frame for the key and
+     its tail.
+  2. Stale `schema_version` statements in `AGENTS.md` and `docs/ADDING_A_GAME.md` now say 5.
+  3. **Ephemeral agent store.** `--require-agent-auth` with an in-memory agent store now refuses
+     to start unless `--allow-ephemeral-agents` (`ARENA_ALLOW_EPHEMERAL_AGENTS`) is given, and a
+     memory store always logs the warning `agent_store_ephemeral`. Chosen over a warning alone
+     because a restart would lock out every agent while looking healthy; the cost is one extra
+     flag for a throwaway demo. `fly.toml` and DEPLOYMENT.md show the durable store.
+  4. A store outage refunds the rate-limit ticket (WS and HTTP), so it is never counted as a
+     failed credential.
+  5. Nits: the WS path compares against a dummy hash for an unknown agent; the join and resume
+     paths re-check that the match is still registered and open after the key check; the
+     `agent_revoked` reservation exception is in §8.1.1; the process-wide umask is gone (the
+     SQLite file and both sidecars are created 0600 before SQLite opens them); the protocol and
+     DEPLOYMENT.md say a UI must render the store-sourced `display_name`, not the client label.
+- **Decisions (Enri, 2026-12-17).** Self-play is allowed (one agent in both seats): documented,
+  and a ratings phase must exclude such matches. **Join deadline for reserved seats:**
+  `--reservation-join-deadline-ms` / `ARENA_RESERVATION_JOIN_DEADLINE_MS`, default 10 minutes,
+  at most one hour; a match whose reserved seat is unclaimed then is aborted with the new abort
+  reason `reservation_expired` (waiting seat gets `match_aborted`, parked spectators close, the
+  slot frees). It is an event-loop timer armed by `POST /matches`, not a sweep. **Deferred:** an
+  operator abort-match endpoint.
+- **Known limits.** A spectator attached before both seats join learns identities from
+  `match_state` and the final transcript. The UI adapter payloads are unchanged (slice 3).
+- **Docs still to do in slice 3 (not done here):** README, `CLAUDE.md`, `AGENTS.md`, handoff,
+  CHANGELOG (the `CLAUDE.md` files are not edited by the coder agent; flag for the owner).
+
+#### Slice 3 - Clients, docs, real-stack run — ✅ COMPLETE (2026-12-17)
+
+- **Python SDK.** `Session.connect(..., api_key=)` and `connect(..., api_key=)`: a string or an
+  `ApiKey`, falling back to `ARENA_API_KEY` when omitted; `False` plays anonymously even if the
+  variable is set. The key is sent only in `hello.auth`. The id is parsed locally; after the
+  `welcome` the session **fails closed** (`AuthenticationError`, socket closed, before any move)
+  unless `authenticated` is true and `players[seat].agent.agent_id` is the key's id, also on
+  `reconnect`. `ApiKey` has no secret in `repr`, `str` or pickle. `arena.sdk.agents` (standard
+  library only): `register_agent`, `get_agent`, `rotate_agent_key`, `revoke_agent`
+  (own key, or `agent_id` + admin token); errors are `AgentApiError` and never carry a
+  credential. New error classes `SeatReservedError` (4403) and `AuthenticationError`.
+- **TypeScript SDK 0.3.0.** `ConnectOptions.apiKey`, `ApiKey`, `AuthenticationError`,
+  `apiKeyFromEnv`, `checkSeatIsAuthenticated`, `registerAgent`, `getAgent`, `rotateAgentKey`,
+  `revokeAgent`, `createMatch` `players[i].agent_id`, the v5 types, `examples/play_seat.ts`, and a
+  README section. No env fallback (explicit, and browsers have none); no Node-only import.
+- **CLI.** `arena-play --seat-0-api-key-env [NAME]` / `--seat-1-api-key-env [NAME]` (no name:
+  `ARENA_API_KEY`). Keys are read and validated before the match is created; a seat without the
+  flag plays anonymously even if the variable is set (two seats, two keys: a default would have
+  presented one key twice). There is deliberately no flag that takes a key.
+- **MCP.** The key comes from the server's environment (`ARENA_API_KEY`) and is sent **only** to
+  the server named in `ARENA_API_KEY_SERVER` (host and port, ws/http alike). The model chooses
+  `join_match`'s `server_url`, so an unmatched URL gets no key and plays anonymously; the result
+  says `agent_key: "sent" | "server_mismatch" | "not_configured"` and `agent_id`, never the key.
+  Stdio only: the HTTP/SSE endpoint has no authentication, so it ignores the variable (and says
+  so). No tool takes a credential argument (asserted).
+- **UI and replay.** `arena.ui` players gain an optional `agent` (omitted for an anonymous seat,
+  so existing screens are byte-for-byte unchanged); `arena-replay` and the plain-text transcript
+  show `name [agent_id]`, never the client label, for v5 transcripts; older transcripts still
+  render.
+- **Docs.** NETWORK_PROTOCOL.md (§8.1.1 client rules, join deadline, §13, abort reason, log events,
+  Appendix A), README ("Agent identity", MCP config), `AGENTS.md`, `docs/ADDING_A_GAME.md`,
+  `docs/MATCH_ARENA_HANDOFF.md` (state, gaps, deferred), `docs/NEXT_SESSION_PROMPT.md`,
+  `docs/ADAPTER_BOUNDARIES.md`, `docs/DEPLOYMENT.md`, `fly.toml`, CHANGELOG. **Left for the
+  owner:** the repo's `CLAUDE.md` still says wire `schema_version` 4 (line 57) and has no Phase 43
+  entry; the coder agent does not edit it.
+- **Tests.** `tests/integration/test_sdk_agent_identity.py` (helpers against a real server, two
+  keyed seats and the public transcript, env fallback, wrong and reserved-seat refusals,
+  fail-closed against a stub server for three kinds of non-authenticating welcome, the CLI),
+  `tests/integration/test_mcp_agent_identity.py`, `tests/unit/ui/test_agent_identity.py`, the
+  TypeScript unit tests and a live TypeScript script run by `test_typescript_sdk.py`.
+- **Real stack (2026-12-17).** `ARENA_REQUIRE_AGENT_AUTH=1 python -m arena.server --transcript-store
+  sqlite:DIR/t.sqlite3`: the agent store defaulted to `DIR/agents.sqlite3` (all three files 0600).
+  Two registered agents (reserved seats) played tic-tac-toe, seat 0 by the Python SDK with its
+  key, seat 1 by `node sdk-ts/examples/play_seat.ts` with its key (from the environment), and a
+  TypeScript spectator watching: both seats finished; the spectator's final transcript, the
+  Python seat's transcript and `GET /matches/{id}/public-transcript` (v5) all showed both agents;
+  `python -m arena.cli --status ... --transcript ...` (arena-replay) rendered `Seat 0: alice-py
+  [ag_...]` and `Seat 1: bob-ts [ag_...]`. A stub server answering `welcome.authenticated=false`
+  made both the Python SDK (`AuthenticationError`) and `play_seat.ts` (exit 3) stop before a
+  move. No key or secret in any client output, the public transcript, the replay or the server log;
+  no traceback. (A spectator attached before the seats join sees no identity in its `welcome`: a
+  reservation is not shown until taken; it learns them from the final transcript. Remote
+  `arena-play` writes only `transcript.json`; the check built the status file from the public
+  transcript, so `arena-replay` of a remote match still needs a `status.json`: a possible
+  follow-up.)
+
+Final review fixes (2026-12-17; a test each): the Python HTTP helpers refuse every redirect
+(`AgentApiError` on 3xx) and bound and sanitise answers; a key pasted as an env-var name is
+refused without being echoed (argparse and `read_key_from_env`); `arena.core.text.strip_controls`
+cleans names printed by `arena-replay` and the text transcript; the Python SDK refuses a key over
+plaintext `ws://` to a non-loopback host (`allow_insecure_key`) and pins it to `api_key_server` /
+`ARENA_API_KEY_SERVER`, and the TS SDK refuses plaintext too; `server_origin` compares
+`(secure, host, port)` and rejects port 0; TS `checkSeatIsAuthenticated` tolerates a missing
+`players`; the reservation timer is dropped once the reserved seats are held or the match starts
+and re-armed if a reserved seat is given up before the start; README CLI example made runnable.
+
+Deferred: an operator abort-match endpoint (abort a running match by id, admin token).
+
+Open questions for Enri: none outstanding after the slice 2 review.

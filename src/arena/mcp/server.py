@@ -13,7 +13,7 @@ import mcp.types as types
 from mcp.server import Server
 
 from arena.mcp.schemas import game_action_schema
-from arena.mcp.session_registry import SessionRegistry
+from arena.mcp.session_registry import SessionRegistry, registry_from_environment
 from arena.sdk._events import (
     ActionRejectedEvent,
     ErrorEvent,
@@ -283,6 +283,10 @@ async def _join_match(
         "match_id": match_id,
         "seat": seat,
         "game_id": handle.session.game_id,
+        # Whether this seat is a verified agent. Never the key, which is not
+        # available to tools: it comes from the server's environment.
+        "agent_key": registry.key_status(server_url),
+        "agent_id": registry.agent_id if registry.key_status(server_url) == "sent" else None,
         # The shape make_move's `action` must take for this game.
         "action_schema": game_action_schema(handle.session.game_id),
         "welcome": welcome_dict,
@@ -523,6 +527,8 @@ def run_stdio(registry: SessionRegistry | None = None) -> None:
     import anyio
     from mcp.server.stdio import stdio_server
 
+    if registry is None:
+        registry = registry_from_environment()
     server = build_server(registry)
 
     async def _run() -> None:

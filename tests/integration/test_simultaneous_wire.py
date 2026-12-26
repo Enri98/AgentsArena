@@ -49,7 +49,7 @@ def _throw(shape: str):  # type: ignore[no-untyped-def]
 
 def _action(match_id: str, seat: int, shape: str) -> Any:
     return ActionResponseEnvelope(
-        schema_version=4,
+        schema_version=5,
         match_id=match_id,
         seat=seat,
         turn_id=str(uuid.uuid4()),
