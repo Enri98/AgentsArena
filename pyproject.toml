@@ -55,8 +55,12 @@ server = [
     "structlog>=24",
 ]
 mcp = [
-    # mcp 2 removed Server.list_tools and friends; arena.mcp targets the 1.x API.
-    "mcp>=1.0,<2",
+    # arena.mcp supports mcp 1.21+ and 2.x (they differ in the low-level Server
+    # API). Before 1.19 the tool decorator rejects a returned CallToolResult, and
+    # 1.19-1.20 fail to import with pydantic 2.12+.
+    "mcp>=1.21,<3",
+    # Validates tool arguments against the input schemas (mcp 2.x does not).
+    "jsonschema>=4",
     # arena.mcp drives matches through the SDK.
     "websockets>=13",
 ]
@@ -64,10 +68,11 @@ dev = [
     "build>=1",
     # Pinned: a new release can turn CI red with no code change (mypy warns on
     # unused ignores). Bump them deliberately, with .pre-commit-config.yaml.
-    "mypy==2.3.1",
+    "mypy==2.4.1",
+    "types-jsonschema",
     "pytest>=8",
     "pytest-timeout>=2.3",
-    "ruff==0.15.7",
+    "ruff==0.17.6",
     "fastapi>=0.110",
     "uvicorn>=0.35",
     "httpx>=0.27",

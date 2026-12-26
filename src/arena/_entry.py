@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 #: The third-party modules each extra provides.
 _EXTRA_MODULES = {
     "server": ("fastapi", "uvicorn", "structlog", "starlette", "websockets"),
-    "mcp": ("mcp", "websockets"),
+    "mcp": ("jsonschema", "mcp", "websockets"),
     "client": ("websockets",),
 }
 

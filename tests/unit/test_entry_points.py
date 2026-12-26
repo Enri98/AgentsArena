@@ -32,6 +32,16 @@ def test_a_missing_extra_is_named(
     assert "pip install 'agents-arena[server]'" in err
 
 
+def test_arena_mcp_without_jsonschema_names_the_mcp_extra(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _broken_module(monkeypatch, "jsonschema")
+    with pytest.raises(SystemExit) as exit_info:
+        _entry.mcp()
+    assert exit_info.value.code == 2
+    assert "pip install 'agents-arena[mcp]'" in capsys.readouterr().err
+
+
 def test_an_unrelated_import_error_is_not_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _broken_module(monkeypatch, "numpy")
     with pytest.raises(ModuleNotFoundError):
