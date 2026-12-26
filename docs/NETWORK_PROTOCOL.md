@@ -1,7 +1,7 @@
 # AgentsArena Network Protocol
 
 **Current wire `schema_version`: 5.** A server decodes versions 1-5, but serves only clients
-that list 4 in `supported_schema_versions` (§7). Appendix A has the version history;
+that list 5 in `supported_schema_versions` (§7). Appendix A has the version history;
 Appendix B the shapes and behaviour that earlier versions had.
 
 This document is the language-agnostic source of truth for the wire protocol between agents and

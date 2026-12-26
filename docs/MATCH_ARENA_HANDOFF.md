@@ -36,8 +36,6 @@ every claim checked against the code; superseded v1-v3 shapes are in its appendi
    `--agent-registration operator` (with `ARENA_ADMIN_TOKEN`), a durable `--agent-store`, and
    decide on `--require-agent-auth` (`docs/DEPLOYMENT.md`). Behind a proxy set
    `ARENA_CLIENT_IP_HEADER`, or the per-IP failed-key caps are shared by every client.
-4. **No license yet.** The owner has not chosen one; `sdk-ts/package.json` declares MIT as a
-   placeholder. Add a `LICENSE` and the `license` field in `pyproject.toml` together.
 
 ## 3. Locked decisions (still binding)
 

@@ -25,9 +25,12 @@ All notable changes to AgentsArena. The format follows
   `ARENA_API_KEY_SERVER`). A client holding a key fails closed unless the server proves it
   verified the seat.
 - `arena.ui` and `arena-replay` show each seat's agent as name plus id.
+- **MIT license** for the repository and both packages.
+- The MCP server supports `mcp` 2.x as well as 1.x, and validates tool arguments itself.
 
 ### Changed
 
+- The `mcp` extra needs `mcp` 1.21 or later, and `jsonschema`.
 - Wire `schema_version` is 5 (`PlayerInfoBody.agent`, `WelcomeBody.authenticated`,
   `MatchStateBody.players`, `RuntimePlayerPayload.agent`); the match transcript inside stays at 4.
   `hello.auth`, reserved until now, carries the key.
