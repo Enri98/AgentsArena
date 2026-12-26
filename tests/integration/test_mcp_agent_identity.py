@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
-from arena.mcp.server import _join_match, build_server
+from arena.mcp.server import _join_match, _tool_definitions
 from arena.mcp.session_registry import SessionRegistry, registry_from_environment
 from arena.sdk import ApiKey, register_agent
 from arena.sdk.errors import AuthenticationError
@@ -119,7 +119,8 @@ def test_a_refused_key_is_reported_without_the_key() -> None:
                 await registry.close_all()
 
         result = asyncio.run(asyncio.wait_for(go(), 30))
-    assert result.isError
+    # is_error on mcp 2.x, isError on 1.x.
+    assert getattr(result, "is_error", None) or getattr(result, "isError", False)
     shown = json.dumps(_body(result))
     assert "invalid_agent_key" in shown
     for secret in (real, forged.reveal(), real.split(".")[1], forged.reveal().split(".")[1]):
@@ -127,19 +128,12 @@ def test_a_refused_key_is_reported_without_the_key() -> None:
 
 
 def test_no_tool_takes_a_key_or_credential_argument() -> None:
-    from mcp import types
-
-    server = build_server()
-
-    async def listed() -> list[Any]:
-        handler = server.request_handlers[types.ListToolsRequest]
-        result = await handler(types.ListToolsRequest(method="tools/list"))
-        return list(result.root.tools)
-
-    tools = asyncio.run(listed())
+    tools = _tool_definitions()  # what the server lists, under mcp 1.x and 2.x alike
     assert tools
     for tool in tools:
-        for name in tool.inputSchema.get("properties", {}):
+        schema = tool.model_dump(by_alias=True)["inputSchema"]
+        assert schema["type"] == "object"
+        for name in schema.get("properties", {}):
             assert not any(
                 word in name.lower() for word in ("key", "token", "auth", "secret", "password")
             ) or name == "resume_token", (tool.name, name)
