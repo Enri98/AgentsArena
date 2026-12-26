@@ -80,10 +80,16 @@ export function toApiKey(key: string | ApiKey): ApiKey {
   return key instanceof ApiKey ? key : new ApiKey(key);
 }
 
+/** `process.env` where there is one (Node), else empty. Typed here: `src` builds without Node's types. */
+function processEnv(): Record<string, string | undefined> {
+  const { process } = globalThis as { process?: { env?: Record<string, string | undefined> } };
+  return process?.env ?? {};
+}
+
 /** The key in environment variable `name` (default `ARENA_API_KEY`); throws `AuthenticationError` if unset or malformed. */
 export function apiKeyFromEnv(
   name: string = API_KEY_ENV,
-  env: Record<string, string | undefined> = globalThis.process?.env ?? {},
+  env: Record<string, string | undefined> = processEnv(),
 ): ApiKey {
   const value = env[name]?.trim();
   if (!value) throw new AuthenticationError(`The environment variable ${name} is not set.`);
